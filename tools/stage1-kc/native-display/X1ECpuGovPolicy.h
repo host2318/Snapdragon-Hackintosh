@@ -221,13 +221,21 @@ static inline ClusterDecision decideClusterTarget(uint32_t d, const GovInputs &i
     return out;
 }
 
-static inline uint32_t pollIntervalMs(x1e_power::EffectiveMode mode, bool boosted, bool active)
+static inline uint32_t pollIntervalMs(x1e_power::EffectiveMode mode,
+                                      bool boosted,
+                                      bool active,
+                                      bool deepIdle = false)
 {
     if (mode == x1e_power::kModePerformance)
         return boosted ? 8u : 16u;
     if (mode == x1e_power::kModeEfficiency)
-        return boosted ? 16u : (active ? 24u : 40u);
-    return boosted ? 24u : 50u;
+        return boosted ? 16u : (active ? 24u : (deepIdle ? 150u : 40u));
+    return boosted ? 24u : (active ? 40u : (deepIdle ? 200u : 50u));
+}
+
+static inline uint32_t lidPollIntervalMs(bool steady)
+{
+    return steady ? 150u : 50u;
 }
 
 static inline uint32_t holdTicksForRaise(x1e_power::EffectiveMode mode, bool uiBoost)

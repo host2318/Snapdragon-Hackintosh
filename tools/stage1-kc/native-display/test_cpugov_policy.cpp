@@ -138,9 +138,15 @@ static void testBatteryEfficiencyCurveAndEClusterCap()
     auto efull = decideClusterTarget(2u, bg);
     CHECK(efull.targetLvl == 12u);
 
-    // Battery poll intervals are relaxed when idle.
+    // Battery poll intervals are relaxed when idle and back off further in deep idle.
+    CHECK(pollIntervalMs(kModePerformance, false, false, true) == 16u);
     CHECK(pollIntervalMs(kModeEfficiency, false, false) == 40u);
+    CHECK(pollIntervalMs(kModeEfficiency, false, false, true) == 150u);
     CHECK(pollIntervalMs(kModeEfficiency, true, true) == 16u);
+    CHECK(pollIntervalMs(kModeLowPower, false, false) == 50u);
+    CHECK(pollIntervalMs(kModeLowPower, false, false, true) == 200u);
+    CHECK(lidPollIntervalMs(true) == 150u);
+    CHECK(lidPollIntervalMs(false) == 50u);
     CHECK(holdTicksForRaise(kModeEfficiency, true) == 4u);
     CHECK(holdTicksForRaise(kModeEfficiency, false) == 2u);
 }

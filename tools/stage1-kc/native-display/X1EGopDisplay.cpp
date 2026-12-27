@@ -1991,8 +1991,11 @@ static inline x1e_cpugov::Telemetry *x1eCpuTelemetry()
     return n;
 }
 
+static volatile int gX1ECpuGovDeepIdle = 0;
+
 static void x1eWakeCpuGovAsync(void)
 {
+    __atomic_store_n(&gX1ECpuGovDeepIdle, 0, __ATOMIC_RELEASE);
     if (gX1ECpuGovCall && __atomic_load_n(&gX1ECpuFreqGov, __ATOMIC_RELAXED) == 3)
         thread_call_enter(gX1ECpuGovCall);
 }
@@ -2238,8 +2241,13 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
         uint64_t dl = 0;
         const bool boosted = inputBoost || animBoost || ioBoost;
         const bool active = uiActive || (lastTotalBusyPct >= 15u);
+        const bool allAtFloor = (gX1EClusterHwLvl[0] == 0u &&
+                                 gX1EClusterHwLvl[1] == 0u &&
+                                 gX1EClusterHwLvl[2] == 0u);
+        const bool deepIdle = (gov == 3) && !boosted && !active && allAtFloor && (lastTotalBusyPct < 10u);
+        __atomic_store_n(&gX1ECpuGovDeepIdle, deepIdle ? 1 : 0, __ATOMIC_RELEASE);
         uint32_t ms = (gov == 3)
-            ? x1e_cpugov::pollIntervalMs(pwrMode, boosted, active)
+            ? x1e_cpugov::pollIntervalMs(pwrMode, boosted, active, deepIdle)
             : ((gov == 2) ? 500u : 100u);
         clock_interval_to_deadline(ms, kMillisecondScale, &dl);
         thread_call_enter_delayed(gX1ECpuGovCall, dl);
@@ -4879,7 +4887,8 @@ static void x1eLidPollTick(thread_call_param_t, thread_call_param_t)
 
     if (gX1ELidPollCall) {
         uint64_t dl = 0;
-        clock_interval_to_deadline(50u, kMillisecondScale, &dl);
+        const bool steady = gX1ELidPublished && (curOpen == gX1ELidReportedState) && (gX1ELidCandStreak == 0u);
+        clock_interval_to_deadline(x1e_cpugov::lidPollIntervalMs(steady), kMillisecondScale, &dl);
         thread_call_enter_delayed(gX1ELidPollCall, dl);
     }
 }
@@ -7318,6 +7327,8 @@ void XnuDisplay::program_hardware_gated()
     if (surface && area * 16 >= static_cast<uint64_t>(fRenderWidth) * fRenderHeight) {
         if (!fFrames++ && !fPanel)
             PE_initialize_console(nullptr, kPEDisableScreen);
+        if (__atomic_load_n(&gX1ECpuGovDeepIdle, __ATOMIC_ACQUIRE) != 0)
+            x1eWakeCpuGovAsync();
         uint64_t now = mach_absolute_time(), gap = 0;
         if (fLastFrameTime)
             absolutetime_to_nanoseconds(now - fLastFrameTime, &gap);
