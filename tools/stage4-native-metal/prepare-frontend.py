@@ -4,6 +4,40 @@ import argparse
 from pathlib import Path
 
 
+def patch_lossless_b38_pitch(text):
+    # '&b38' (Apple lossless-compressed 2-plane 10-bit 'b3a8') uses the same 16-line tiled
+    # bytes-per-row accounting as '&BGA' on plane 0 (4 Bpp BGR10A2/XR10) and plane 1 (1 Bpp A8/R8).
+    anchor = """    if (surfFourCC == 0x26424741u /* '&BGA' */ && planeCount == 1 && plane == 0 && bpr >= 16u && (bpr % 16u) == 0u &&
+        (rawMtlFmt == (uint64_t)MTLPixelFormatBGRA8Unorm || rawMtlFmt == (uint64_t)MTLPixelFormatBGRA8Unorm_sRGB)) {
+        const size_t pw = IOSurfaceGetWidth(iosurface);
+        const size_t linear = bpr / 16u;
+        const uint64_t planeRel0 = (planeBase && surfBase && (uintptr_t)planeBase >= (uintptr_t)surfBase)
+            ? (uint64_t)((uintptr_t)planeBase - (uintptr_t)surfBase) : UINT64_MAX;
+        if (pw > 0 && linear >= pw * 4u && linear < ((pw + 15u) & ~(size_t)15u) * 4u + 64u && planeRel0 < (uint64_t)allocSize &&
+            (uint64_t)linear * (uint64_t)planeHeight <= (uint64_t)allocSize - planeRel0) {
+            bpr = linear;
+        }
+    }"""
+    addition = """
+    // X1E: '&b38' (Apple lossless-compressed 2-plane 10-bit 'b3a8') uses 16-line tiled bpr accounting.
+    if (surfFourCC == 0x26623338u /* '&b38' */ && planeCount >= 1 && bpr >= 16u && (bpr % 16u) == 0u) {
+        const size_t pw = IOSurfaceGetWidth(iosurface);
+        const size_t linear = bpr / 16u;
+        const size_t bpp = (plane == 0) ? 4u : 1u;
+        const BOOL fmtOk = (plane == 0)
+            ? (rawMtlFmt == 550u || rawMtlFmt == 551u || rawMtlFmt == 554u || rawMtlFmt == 555u ||
+               rawMtlFmt == (uint64_t)MTLPixelFormatBGR10A2Unorm)
+            : (rawMtlFmt == (uint64_t)MTLPixelFormatA8Unorm || rawMtlFmt == (uint64_t)MTLPixelFormatR8Unorm);
+        const uint64_t planeRel0 = (planeBase && surfBase && (uintptr_t)planeBase >= (uintptr_t)surfBase)
+            ? (uint64_t)((uintptr_t)planeBase - (uintptr_t)surfBase) : UINT64_MAX;
+        if (fmtOk && pw > 0 && linear >= pw * bpp && linear < ((pw + 15u) & ~(size_t)15u) * bpp + 64u &&
+            planeRel0 < (uint64_t)allocSize && (uint64_t)linear * (uint64_t)planeHeight <= (uint64_t)allocSize - planeRel0) {
+            bpr = linear;
+        }
+    }"""
+    return replace_once(text, anchor, anchor + addition)
+
+
 def dynamic_threadgroup_source(text):
     # Keep one TLS definition in the bundle. Scope restores nested compiles.
     prefix = """#include "X1EThreadgroup.hpp"
@@ -451,15 +485,441 @@ static_assert(NM_A740_BINDLESS_ARGBUF_SLOT_COUNT == x1e_mip::afterTier1);""")
 """ + anchor)
 
 
+def guard_wait_and_post_seal_handlers(text):
+    """Match Apple _MTLCommandBuffer waitUntil* / post-seal handler / active-encoder sync.
+
+    1. Never auto-commit an uncommitted command buffer inside -waitUntilScheduled or
+       -waitUntilCompleted (e.g., Weather/VFX Main Thread waiting on UIScene background
+       while com.apple.vfx.runtime-thread is still encoding an open render pass).
+    2. Never fire a late public -addCompletedHandler: asynchronously after completion
+       has already sealed (prevents MPSAutoCache's MPSCommandBufferImageCache from being
+       removed from userDictionary and freed mid-MPSImageGaussianBlur), while keeping
+       __waitUntilCompletedAsync: post-seal delivery intact.
+    3. Synchronize -commit / -commitAndWaitUntilSubmitted / -_executeCommitOnSubmitQueue
+       against active Render, Parallel, Compute, and Blit encoders, and register active
+       render encoders before nm_v2_batch_begin_render_pass_*.
+    """
+    text = replace_once(
+        text,
+        """- (void)addCompletedHandler:(MTLCommandBufferHandler)block {
+    if (!block) return;
+    MTLCommandBufferHandler copied = [block copy];
+    BOOL launchDrainer = NO;
+    dispatch_queue_t cbQ = nil;
+    NMV2_LOCK(self) {
+        if (!_completedHandlers) _completedHandlers = [[NSMutableArray alloc] init];
+        [_completedHandlers addObject:copied];
+        if (_compHandlersSealed && !_compDrainerActive) {
+            _compDrainerActive = YES;
+            launchDrainer = YES;
+            cbQ = _resolvedCallbackQueue;
+        }
+    }
+    if (launchDrainer) {
+        [self _runCompletedDrainerOnQueue:cbQ];
+    }
+}
+- (void)__waitUntilScheduledAsync:(MTLCommandBufferHandler)handler {
+    [self addScheduledHandler:handler];
+}
+- (void)__waitUntilCompletedAsync:(MTLCommandBufferHandler)handler {
+    [self addCompletedHandler:handler];
+}""",
+        """- (void)_addCompletedHandler:(MTLCommandBufferHandler)block allowPostSeal:(BOOL)allowPostSeal {
+    if (!block) return;
+    MTLCommandBufferHandler copied = [block copy];
+    BOOL launchDrainer = NO;
+    dispatch_queue_t cbQ = nil;
+    NMV2_LOCK(self) {
+        if (_compHandlersSealed) {
+            if (!allowPostSeal) {
+                return;
+            }
+            if (!_completedHandlers) _completedHandlers = [[NSMutableArray alloc] init];
+            [_completedHandlers addObject:copied];
+            if (!_compDrainerActive) {
+                _compDrainerActive = YES;
+                launchDrainer = YES;
+                cbQ = _resolvedCallbackQueue;
+            }
+        } else {
+            if (!_completedHandlers) _completedHandlers = [[NSMutableArray alloc] init];
+            [_completedHandlers addObject:copied];
+        }
+    }
+    if (launchDrainer) {
+        [self _runCompletedDrainerOnQueue:cbQ];
+    }
+}
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block {
+    [self _addCompletedHandler:block allowPostSeal:NO];
+}
+- (void)__waitUntilScheduledAsync:(MTLCommandBufferHandler)handler {
+    [self addScheduledHandler:handler];
+}
+- (void)__waitUntilCompletedAsync:(MTLCommandBufferHandler)handler {
+    [self _addCompletedHandler:handler allowPostSeal:YES];
+}""",
+    )
+
+    text = replace_once(
+        text,
+        """- (void)waitUntilScheduled {
+    const void *x1eCaller = __builtin_extract_return_addr(__builtin_return_address(0));
+    if ([self status] < MTLCommandBufferStatusCommitted) {
+        if (_queue) {
+            [_queue _commitBuffer:self preferInline:YES];
+        } else {
+            [self commit];
+        }
+    }
+    [self _ensureSubmittedIfOnSubmitQueue];""",
+        """- (void)waitUntilScheduled {
+    const void *x1eCaller = __builtin_extract_return_addr(__builtin_return_address(0));
+    [self _ensureSubmittedIfOnSubmitQueue];""",
+    )
+
+    text = replace_once(
+        text,
+        """- (void)waitUntilCompleted {
+    if ([self status] < MTLCommandBufferStatusCommitted) {
+        if (_queue) {
+            [_queue _commitBuffer:self preferInline:YES];
+        } else {
+            [self commit];
+        }
+    }
+    [self _ensureSubmittedIfOnSubmitQueue];""",
+        """- (void)waitUntilCompleted {
+    [self _ensureSubmittedIfOnSubmitQueue];""",
+    )
+
+    text = replace_once(
+        text,
+        "    BOOL _inRenderPass; // #510: YES while inside an active NMV2RenderCommandEncoder\n",
+        """    BOOL _inRenderPass; // #510: YES while inside an active NMV2RenderCommandEncoder
+    std::atomic<uint32_t> _activeEncoderTotalAtomic;
+    uint32_t _activeRenderEncCount;
+    uint32_t _activeParallelEncCount;
+    uint32_t _activeComputeEncCount;
+    uint32_t _activeBlitEncCount;
+    BOOL _activeEncoderOwnerValid;
+    pthread_t _activeEncoderOwnerThread;
+""",
+    )
+
+    text = replace_once(
+        text,
+        """@interface NMV2BlitCommandEncoder : NMV2Object <MTLBlitCommandEncoder> {
+@public
+    NMV2CommandBuffer *_cmdBuf;
+}""",
+        """@interface NMV2BlitCommandEncoder : NMV2Object <MTLBlitCommandEncoder> {
+@public
+    NMV2CommandBuffer *_cmdBuf;
+    BOOL _ended;
+}""",
+    )
+
+    text = replace_once(
+        text,
+        """@interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
+@public
+    NMV2CommandBuffer *_cmdBuf;
+    MTLDispatchType _dispatchType;""",
+        """@interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
+@public
+    NMV2CommandBuffer *_cmdBuf;
+    BOOL _ended;
+    MTLDispatchType _dispatchType;""",
+    )
+
+    text = replace_once(
+        text,
+        """- (void)_executeCommitOnSubmitQueue {
+    // Inline and worker submits hold the same per-queue execution token.""",
+        """- (void)_executeCommitOnSubmitQueue {
+    [self _waitForActiveEncodersBeforeCommit];
+    // Inline and worker submits hold the same per-queue execution token.""",
+    )
+
+    text = replace_once(
+        text,
+        """    _gpuTsState = 2u;
+}
+- (void)commit {
+    if (_gpuTsState == 1u) [self _nmGpuTsEnd];""",
+        """    _gpuTsState = 2u;
+}
+- (void)_beginActiveEncoderKind:(uint32_t)kind {
+    if (!_waitCond) {
+        _activeEncoderTotalAtomic.fetch_add(1u, std::memory_order_acq_rel);
+        return;
+    }
+    [_waitCond lock];
+    if (kind == 0u) _activeRenderEncCount += 1u;
+    else if (kind == 1u) _activeParallelEncCount += 1u;
+    else if (kind == 2u) _activeComputeEncCount += 1u;
+    else _activeBlitEncCount += 1u;
+    if (_activeParallelEncCount == 0u) {
+        _activeEncoderOwnerThread = pthread_self();
+        _activeEncoderOwnerValid = YES;
+    }
+    const uint32_t total = _activeRenderEncCount + _activeParallelEncCount +
+                           _activeComputeEncCount + _activeBlitEncCount;
+    _activeEncoderTotalAtomic.store(total, std::memory_order_release);
+    [_waitCond unlock];
+}
+- (void)_endActiveEncoderKind:(uint32_t)kind {
+    if (!_waitCond) {
+        _activeEncoderTotalAtomic.fetch_sub(1u, std::memory_order_acq_rel);
+        return;
+    }
+    [_waitCond lock];
+    if (kind == 0u && _activeRenderEncCount > 0u) _activeRenderEncCount -= 1u;
+    else if (kind == 1u && _activeParallelEncCount > 0u) _activeParallelEncCount -= 1u;
+    else if (kind == 2u && _activeComputeEncCount > 0u) _activeComputeEncCount -= 1u;
+    else if (kind == 3u && _activeBlitEncCount > 0u) _activeBlitEncCount -= 1u;
+    const uint32_t nonParallel = _activeRenderEncCount + _activeComputeEncCount + _activeBlitEncCount;
+    if (nonParallel == 0u) _activeEncoderOwnerValid = NO;
+    const uint32_t total = nonParallel + _activeParallelEncCount;
+    _activeEncoderTotalAtomic.store(total, std::memory_order_release);
+    if (total == 0u) [_waitCond broadcast];
+    [_waitCond unlock];
+}
+- (void)_waitForActiveEncodersBeforeCommit {
+    if (__builtin_expect(_activeEncoderTotalAtomic.load(std::memory_order_acquire) == 0u, 1)) return;
+    if (!_waitCond) return;
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.25];
+    [_waitCond lock];
+    while (_activeRenderEncCount > 0u || _activeParallelEncCount > 0u ||
+           _activeComputeEncCount > 0u || _activeBlitEncCount > 0u) {
+        if (_activeParallelEncCount == 0u && _activeEncoderOwnerValid &&
+            pthread_equal(_activeEncoderOwnerThread, pthread_self())) {
+            break;
+        }
+        if (![_waitCond waitUntilDate:deadline]) break;
+    }
+    [_waitCond unlock];
+}
+- (void)commit {
+    [self _waitForActiveEncodersBeforeCommit];
+    if (_gpuTsState == 1u) [self _nmGpuTsEnd];""",
+    )
+
+    text = replace_once(
+        text,
+        """- (BOOL)commitAndWaitUntilSubmitted {
+    if (_gpuTsState == 1u) [self _nmGpuTsEnd];""",
+        """- (BOOL)commitAndWaitUntilSubmitted {
+    [self _waitForActiveEncodersBeforeCommit];
+    if (_gpuTsState == 1u) [self _nmGpuTsEnd];""",
+    )
+
+    text = replace_once(
+        text,
+        """- (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+    NMV2BlitCommandEncoder *enc = [[NMV2BlitCommandEncoder alloc] init];
+    enc->_cmdBuf = self;
+    return enc;
+}""",
+        """- (id<MTLBlitCommandEncoder>)blitCommandEncoder {
+    NMV2BlitCommandEncoder *enc = [[NMV2BlitCommandEncoder alloc] init];
+    enc->_cmdBuf = self;
+    enc->_ended = NO;
+    [self _beginActiveEncoderKind:3u];
+    return enc;
+}""",
+    )
+
+    text = replace_once(
+        text,
+        """- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
+    NMV2ComputeCommandEncoder *enc = [[NMV2ComputeCommandEncoder alloc] init];
+    enc->_cmdBuf = self;
+    enc->_dispatchType = dispatchType;
+    enc->_csBindlessDirty = YES;
+    return enc;
+}""",
+        """- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
+    NMV2ComputeCommandEncoder *enc = [[NMV2ComputeCommandEncoder alloc] init];
+    enc->_cmdBuf = self;
+    enc->_ended = NO;
+    enc->_dispatchType = dispatchType;
+    enc->_csBindlessDirty = YES;
+    [self _beginActiveEncoderKind:2u];
+    return enc;
+}""",
+    )
+
+    text = replace_once(
+        text,
+        """    penc->_ended = NO;
+    return (id<MTLParallelRenderCommandEncoder>)penc;""",
+        """    penc->_ended = NO;
+    [self _beginActiveEncoderKind:1u];
+    return (id<MTLParallelRenderCommandEncoder>)penc;""",
+    )
+
+    text = replace_once(
+        text,
+        """    const int32_t rc = hasVisDesc
+        ? nm_v2_batch_begin_render_pass_mrt_with_visibility(
+              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen,
+              &visDesc)
+        : nm_v2_batch_begin_render_pass_mrt_ex(
+              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen);
+    if (rc != NM_V2_OK) {
+        nm_v2_oslog_err("begin_render_pass_mrt_ex failed rc=%d %ux%u colors=%u ds=%u mode=%u arr=%u",
+                        rc, rp.render_width, rp.render_height, rp.color_count,
+                        rp.has_depth_stencil, rp.render_mode, renderArrayLen);
+        nm_v2_diag_logf("begin_render_pass_mrt_ex failed rc=%d %ux%u colors=%u ds=%u mode=%u arr=%u",
+                        rc, rp.render_width, rp.render_height, rp.color_count,
+                        rp.has_depth_stencil, rp.render_mode, renderArrayLen);
+        NMV2_LOCK(self) {
+            _error = nm_make_error(rc, @"nm_v2_batch_begin_render_pass_mrt_ex failed");
+        }
+        return nil;
+    }""",
+        """    [self _beginActiveEncoderKind:0u];
+    const int32_t rc = hasVisDesc
+        ? nm_v2_batch_begin_render_pass_mrt_with_visibility(
+              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen,
+              &visDesc)
+        : nm_v2_batch_begin_render_pass_mrt_ex(
+              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen);
+    if (rc != NM_V2_OK) {
+        [self _endActiveEncoderKind:0u];
+        nm_v2_oslog_err("begin_render_pass_mrt_ex failed rc=%d %ux%u colors=%u ds=%u mode=%u arr=%u",
+                        rc, rp.render_width, rp.render_height, rp.color_count,
+                        rp.has_depth_stencil, rp.render_mode, renderArrayLen);
+        nm_v2_diag_logf("begin_render_pass_mrt_ex failed rc=%d %ux%u colors=%u ds=%u mode=%u arr=%u",
+                        rc, rp.render_width, rp.render_height, rp.color_count,
+                        rp.has_depth_stencil, rp.render_mode, renderArrayLen);
+        NMV2_LOCK(self) {
+            _error = nm_make_error(rc, @"nm_v2_batch_begin_render_pass_mrt_ex failed");
+        }
+        return nil;
+    }""",
+    )
+
+    text = replace_once(
+        text,
+        """- (void)endEncoding {}
+- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {""",
+        """- (void)endEncoding {
+    if (_ended) return;
+    _ended = YES;
+    if (_cmdBuf) [_cmdBuf _endActiveEncoderKind:3u];
+}
+- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {""",
+    )
+
+    text = replace_once(
+        text,
+        """    nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
+    _cmdBuf->_hasGpuCommands = YES;
+}
+@end
+
+@implementation NMV2ComputeCommandEncoder""",
+        """    nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
+    _cmdBuf->_hasGpuCommands = YES;
+}
+- (void)dealloc {
+    if (!_ended) {
+        [self endEncoding];
+    }
+}
+@end
+
+@implementation NMV2ComputeCommandEncoder""",
+    )
+
+    text = replace_once(
+        text,
+        """- (void)endEncoding {
+    for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
+        _boundTransientBuffers[i] = nil;
+    }
+}
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {""",
+        """- (void)endEncoding {
+    if (_ended) return;
+    _ended = YES;
+    for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
+        _boundTransientBuffers[i] = nil;
+    }
+    if (_cmdBuf) [_cmdBuf _endActiveEncoderKind:2u];
+}
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {""",
+    )
+
+    text = replace_once(
+        text,
+        """    nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
+    _cmdBuf->_hasGpuCommands = YES;
+}
+@end
+
+@implementation NMV2RenderCommandEncoder""",
+        """    nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
+    _cmdBuf->_hasGpuCommands = YES;
+}
+- (void)dealloc {
+    if (!_ended) {
+        [self endEncoding];
+    }
+}
+@end
+
+@implementation NMV2RenderCommandEncoder""",
+    )
+
+    text = replace_once(
+        text,
+        """    if (_cmdBuf) {
+        _cmdBuf->_inRenderPass = NO;
+    }
+    const uint32_t pendingCopyCount = _singleSampleResolveCount;""",
+        """    if (_cmdBuf) {
+        _cmdBuf->_inRenderPass = NO;
+    }
+    struct RenderTailGuard {
+        NMV2CommandBuffer *cb;
+        ~RenderTailGuard() { if (cb) [cb _endActiveEncoderKind:0u]; }
+    } renderTailGuard{_cmdBuf};
+    const uint32_t pendingCopyCount = _singleSampleResolveCount;""",
+    )
+
+    text = replace_once(
+        text,
+        """    if (!cb || !desc) return;
+    NMV2RenderCommandEncoder *realEnc = (NMV2RenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:desc];""",
+        """    if (!cb || !desc) {
+        if (cb) [cb _endActiveEncoderKind:1u];
+        return;
+    }
+    struct ParallelEncGuard {
+        NMV2CommandBuffer *cb;
+        ~ParallelEncGuard() { [cb _endActiveEncoderKind:1u]; }
+    } guard{cb};
+    NMV2RenderCommandEncoder *realEnc = (NMV2RenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:desc];""",
+    )
+    return text
+
+
 def prepare(source, output):
     if source.resolve() == output.resolve():
         raise ValueError("请使用独立输出目录")
     text = source.read_text()
     if "IOSurfaceIncrementUseCount(" in text:
         raise ValueError("前端已管理 IOSurface 使用计数，请先核对生命周期")
+    text = patch_lossless_b38_pitch(text)
     text = order_surface_callbacks(text)
     text = streamline_submissions(text)
     text = wait_for_cg_surface_writes(text)
+    text = guard_wait_and_post_seal_handlers(text)
     marker = "    uintptr_t _retainedRecent[64];"
     text = replace_once(text, marker, marker + "\n    id _x1eVideoLease;\n    BOOL _x1eHasMultiPlane;\n    BOOL _x1eInlineSafeWaitsAtCommit;")
     marker = "    cb->_retainedRecent[idx] = p;\n    [cb->_retainedObjects addObject:obj];"
@@ -934,6 +1394,7 @@ static bool nm_v2_x1e_cmdbuf_clean(id cmdBuf) {
     text = dynamic_threadgroup_source(text)
     text = compute_mip_writes(text)
     text = approximate_bicubic_with_linear(text)
+    text = promote_non_iosurface_xr10_550(text)
     # Last, so that nm_x1e_boot_arg_set is defined.
     text += '\n#include "X1EFreeWakeup.hpp"\n'
     output.write_text(text)
@@ -2056,6 +2517,305 @@ def approximate_bicubic_with_linear(text):
         sp.mag_filter = (descriptor.magFilter != MTLSamplerMinMagFilterNearest)
             ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;""",
     )
+def promote_non_iosurface_xr10_550(text):
+    """Promote owned & MTLHeap MTLPixelFormatRGB10A8_2P_XR10 (550) textures to RGBA16Float with dual-SDS.
+
+    Apple Silicon's private 2-plane RGB10A8_2P_XR10 (550) format carries 8-bit alpha (A8) and
+    extended-range [-0.753, +1.251] RGB. Mapping non-IOSurface 550 offscreen textures to
+    NM_FMT_BGR10A2_UNORM crushes alpha to 2 bits (4 discrete levels) and clips extended-range
+    values to [0, 1], causing visible banding on WindowServer Liquid Glass UI and wallpapers in SDR.
+    Keep 'b3a8' swapchain IOSurfaces on zero-copy 10-bit BGR10A2 while backing owned/heap 550
+    textures with RGBA16Float and pre-compiling an FP16 SDS variant so one 550 PSO renders to
+    both targets with matching SP_PS_MRT_REG and RB_MRT_BUF_INFO. Kill switch: X1E_DISABLE_OWN550_FP16=1.
+    """
+    text = replace_once(
+        text,
+        "static inline BOOL nm_v2_get_format_block_info(",
+        """static inline BOOL nm_v2_should_promote_own550(uint64_t mtlFmt) {
+    if (mtlFmt != 550ULL) return NO;
+    static const BOOL sDisabled = []() {
+        const char *env = getenv("X1E_DISABLE_OWN550_FP16");
+        return (env != nullptr && env[0] == '1') ? YES : NO;
+    }();
+    return !sDisabled;
+}
+
+static inline BOOL nm_v2_get_format_block_info(""",
+    )
+    text = replace_once(
+        text,
+        """- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:", "invalid_dev_or_desc", desc, 0, 0);
+        return nil;
+    }""",
+        """- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
+    NMV2DeviceState *st = nm_v2_state(self);
+    if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) {
+        nm_v2_log_nil_tex("newTextureWithDescriptor:", "invalid_dev_or_desc", desc, 0, 0);
+        return nil;
+    }
+    if (nm_v2_should_promote_own550((uint64_t)desc.pixelFormat)) {
+        MTLTextureDescriptor *fp16Desc = [desc copy];
+        fp16Desc.pixelFormat = MTLPixelFormatRGBA16Float;
+        NMV2Texture *tex = (NMV2Texture *)[self newTextureWithDescriptor:fp16Desc];
+        if (tex && tex->_desc) {
+            MTLTextureDescriptor *restored = [tex->_desc copy];
+            restored.pixelFormat = desc.pixelFormat;
+            tex->_desc = restored;
+        }
+        return tex;
+    }""",
+    )
+    text = replace_once(
+        text,
+        """- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc {
+    if (!desc || desc.width == 0 || desc.height == 0) {
+        return MTLSizeAndAlign{ 0, 256u };
+    }""",
+        """- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc {
+    if (!desc || desc.width == 0 || desc.height == 0) {
+        return MTLSizeAndAlign{ 0, 256u };
+    }
+    if (nm_v2_should_promote_own550((uint64_t)desc.pixelFormat)) {
+        MTLTextureDescriptor *fp16Desc = [desc copy];
+        fp16Desc.pixelFormat = MTLPixelFormatRGBA16Float;
+        return [self heapTextureSizeAndAlignWithDescriptor:fp16Desc];
+    }""",
+    )
+    text = replace_once(
+        text,
+        """- (id<MTLTexture>)_newHeapTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                 explicitOffset:(NSUInteger)explicitOff
+                              hasExplicitOffset:(BOOL)hasExplicit {
+    NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+    if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;""",
+        """- (id<MTLTexture>)_newHeapTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                 explicitOffset:(NSUInteger)explicitOff
+                              hasExplicitOffset:(BOOL)hasExplicit {
+    NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+    if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
+    if (nm_v2_should_promote_own550((uint64_t)desc.pixelFormat)) {
+        MTLTextureDescriptor *fp16Desc = [desc copy];
+        fp16Desc.pixelFormat = MTLPixelFormatRGBA16Float;
+        NMV2Texture *tex = (NMV2Texture *)[self _newHeapTextureWithDescriptor:fp16Desc
+                                                               explicitOffset:explicitOff
+                                                            hasExplicitOffset:hasExplicit];
+        if (tex && tex->_desc) {
+            MTLTextureDescriptor *restored = [tex->_desc copy];
+            restored.pixelFormat = desc.pixelFormat;
+            tex->_desc = restored;
+        }
+        return tex;
+    }""",
+    )
+    text = replace_once(
+        text,
+        """- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                    textureType:(MTLTextureType)textureType
+                                         levels:(NSRange)levelRange
+                                         slices:(NSRange)sliceRange
+                                        swizzle:(MTLTextureSwizzleChannels)swizzle {
+    NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);""",
+        """- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                    textureType:(MTLTextureType)textureType
+                                         levels:(NSRange)levelRange
+                                         slices:(NSRange)sliceRange
+                                        swizzle:(MTLTextureSwizzleChannels)swizzle {
+    if (_nmPixelFormat == NM_FMT_RGBA16_FLOAT &&
+        _desc && (uint64_t)_desc.pixelFormat == 550ULL &&
+        ((uint64_t)pixelFormat == 550ULL || (uint64_t)pixelFormat == 551ULL)) {
+        NMV2Texture *view = (NMV2Texture *)[self newTextureViewWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                   textureType:textureType
+                                                                        levels:levelRange
+                                                                        slices:sliceRange
+                                                                       swizzle:swizzle];
+        if (view && view->_desc) {
+            MTLTextureDescriptor *vdesc = [view->_desc copy];
+            vdesc.pixelFormat = pixelFormat;
+            view->_desc = vdesc;
+        }
+        return view;
+    }
+    NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);""",
+    )
+    text = replace_once(
+        text,
+        """    NMV2StateSegmentSlab *_sdsSlab;      // nm04a Pillar 2: pre-compiled CP_SET_DRAW_STATE group 0 BO
+    uint64_t _sdsVa;
+    uint64_t _sdsEpoch;                  // #912 P1-4: matches NMV2DeviceState::_smallBufEpochAtomic
+    uint32_t _sdsDwords;""",
+        """    NMV2StateSegmentSlab *_sdsSlab;      // nm04a Pillar 2: pre-compiled CP_SET_DRAW_STATE group 0 BO
+    uint64_t _sdsVa;
+    uint64_t _sdsEpoch;                  // #912 P1-4: matches NMV2DeviceState::_smallBufEpochAtomic
+    uint32_t _sdsDwords;
+    uint8_t _fmt550MrtMask;              // colorAttachments bitmask with MTLPixelFormat 550
+    NMV2StateSegmentSlab *_sdsSlabFp16;  // pre-compiled FP16 SDS variant for promoted owned/heap 550
+    uint64_t _sdsVaFp16;
+    uint64_t _sdsEpochFp16;
+    uint32_t _sdsDwordsFp16;""",
+    )
+    text = replace_once(
+        text,
+        """                pso->_sdsSlab = sdsSlab;
+                pso->_sdsVa = sdsVa;
+                pso->_sdsDwords = sdsWritten;
+                pso->_sdsEpoch = sdsSlab->_epoch;
+            }
+        }
+    }
+    return nm_v2_publish_pipeline(st, cacheKey, pso);""",
+        """                pso->_sdsSlab = sdsSlab;
+                pso->_sdsVa = sdsVa;
+                pso->_sdsDwords = sdsWritten;
+                pso->_sdsEpoch = sdsSlab->_epoch;
+            }
+        }
+    }
+    uint8_t fmt550MrtMask = 0u;
+    for (NSUInteger fi = 0; fi < 8; ++fi) {
+        MTLRenderPipelineColorAttachmentDescriptor *ca = descriptor.colorAttachments[fi];
+        if (ca && (uint64_t)ca.pixelFormat == 550ULL) fmt550MrtMask |= (uint8_t)(1u << fi);
+    }
+    pso->_fmt550MrtMask = fmt550MrtMask;
+    if (!sDisableSds && fmt550MrtMask != 0u && pso->_hasMrtExt) {
+        NmV2RenderPipelineDesc descFp16 = pso->_descTemplate;
+        NmV2RenderPipelineMrtExt mrtFp16 = pso->_mrtExt;
+        for (int fi = 0; fi < 8; ++fi) {
+            if ((fmt550MrtMask & (1u << fi)) != 0u) {
+                mrtFp16.mrts[fi].pixel_format = NM_FMT_RGBA16_FLOAT;
+                if (fi == 0) descFp16.mrt0_format = NM_FMT_RGBA16_FLOAT;
+            }
+        }
+        uint32_t sdsWordsFp16[512];
+        uint32_t sdsWrittenFp16 = 0u;
+        if (nm_v2_compile_pso_draw_state(
+                st->_dev, &descFp16,
+                &mrtFp16,
+                pso->_hasLinkageExt ? &pso->_linkageExt : nullptr,
+                pso->_hasExt2 ? &pso->_ext2 : nullptr,
+                sdsWordsFp16, (uint32_t)(sizeof(sdsWordsFp16) / sizeof(sdsWordsFp16[0])),
+                &sdsWrittenFp16) == NM_V2_OK &&
+            sdsWrittenFp16 > 0u) {
+            NMV2StateSegmentSlab *sdsSlabFp16 = nil;
+            uint64_t sdsVaFp16 = 0ULL;
+            if ([st _uploadPsoDrawStateWords:sdsWordsFp16 count:sdsWrittenFp16
+                                     outSlab:&sdsSlabFp16 outVa:&sdsVaFp16] &&
+                sdsSlabFp16 && sdsVaFp16 != 0ULL) {
+                pso->_sdsSlabFp16 = sdsSlabFp16;
+                pso->_sdsVaFp16 = sdsVaFp16;
+                pso->_sdsDwordsFp16 = sdsWrittenFp16;
+                pso->_sdsEpochFp16 = sdsSlabFp16->_epoch;
+            }
+        }
+    }
+    return nm_v2_publish_pipeline(st, cacheKey, pso);""",
+    )
+    text = replace_once(
+        text,
+        """    NmV2DrawBundle bnd{};
+    NmV2RenderPipelineDesc pipeDesc{};""",
+        """    NmV2DrawBundle bnd{};
+    NmV2RenderPipelineDesc pipeDesc{};
+    NmV2RenderPipelineMrtExt mrtExtOverride{};""",
+    )
+    text = replace_once(
+        text,
+        """        bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
+        bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
+        bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
+        bnd.vs_pvt_id = vsPvt.token_id;
+        bnd.vs_pvt_gen = vsPvt.token_generation;
+        bnd.vs_pvt_kind = vsPvt.token_kind;
+        bnd.vs_pvt_flags = vsPvt.token_flags;
+        bnd.fs_pvt_id = fsPvt.token_id;
+        bnd.fs_pvt_gen = fsPvt.token_generation;
+        bnd.fs_pvt_kind = fsPvt.token_kind;
+        bnd.fs_pvt_flags = fsPvt.token_flags;
+        if (_pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
+            NMV2DeviceState *sdsDevSt = nm_v2_state(_cmdBuf->_device);
+            if (sdsDevSt != nil &&
+                _pipeline->_sdsEpoch == sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire)) {
+                nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
+                bnd.sds_va = _pipeline->_sdsVa;
+                bnd.sds_dwords = _pipeline->_sdsDwords;
+                bnd.sds_bo_id = _pipeline->_sdsSlab->_res.token_id;
+                bnd.sds_bo_gen = _pipeline->_sdsSlab->_res.token_generation;
+                bnd.sds_bo_kind = _pipeline->_sdsSlab->_res.token_kind;
+                bnd.sds_bo_flags = _pipeline->_sdsSlab->_res.token_flags;
+            }
+        }""",
+        """        bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
+        bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
+        bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
+        bnd.vs_pvt_id = vsPvt.token_id;
+        bnd.vs_pvt_gen = vsPvt.token_generation;
+        bnd.vs_pvt_kind = vsPvt.token_kind;
+        bnd.vs_pvt_flags = vsPvt.token_flags;
+        bnd.fs_pvt_id = fsPvt.token_id;
+        bnd.fs_pvt_gen = fsPvt.token_generation;
+        bnd.fs_pvt_kind = fsPvt.token_kind;
+        bnd.fs_pvt_flags = fsPvt.token_flags;
+        NMV2DeviceState *sdsDevSt = nm_v2_state(_cmdBuf->_device);
+        BOOL mrtFmtMismatch = NO;
+        if (_pipeline->_hasMrtExt) {
+            for (int mi = 0; mi < 8; ++mi) {
+                NMV2Texture *attTex = _colorAttachments[mi];
+                if (attTex && attTex->_nmPixelFormat != 0u &&
+                    _pipeline->_mrtExt.mrts[mi].pixel_format != NM_FMT_NONE &&
+                    attTex->_nmPixelFormat != _pipeline->_mrtExt.mrts[mi].pixel_format) {
+                    mrtFmtMismatch = YES;
+                    break;
+                }
+            }
+        }
+        BOOL useFp16Sds = NO;
+        if (mrtFmtMismatch) {
+            mrtExtOverride = _pipeline->_mrtExt;
+            BOOL matchesFp16Variant = (_pipeline->_fmt550MrtMask != 0u);
+            for (int mi = 0; mi < 8; ++mi) {
+                NMV2Texture *attTex = _colorAttachments[mi];
+                if (attTex && attTex->_nmPixelFormat != 0u &&
+                    mrtExtOverride.mrts[mi].pixel_format != NM_FMT_NONE) {
+                    mrtExtOverride.mrts[mi].pixel_format = attTex->_nmPixelFormat;
+                    if (mi == 0) pipeDesc.mrt0_format = attTex->_nmPixelFormat;
+                }
+                const uint16_t expFp16 = ((_pipeline->_fmt550MrtMask & (1u << mi)) != 0u)
+                    ? (uint16_t)NM_FMT_RGBA16_FLOAT
+                    : _pipeline->_mrtExt.mrts[mi].pixel_format;
+                if (mrtExtOverride.mrts[mi].pixel_format != expFp16) {
+                    matchesFp16Variant = NO;
+                }
+            }
+            bnd.mrt_ext = &mrtExtOverride;
+            useFp16Sds = matchesFp16Variant;
+        }
+        if (!mrtFmtMismatch && _pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
+            if (sdsDevSt != nil &&
+                _pipeline->_sdsEpoch == sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire)) {
+                nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
+                bnd.sds_va = _pipeline->_sdsVa;
+                bnd.sds_dwords = _pipeline->_sdsDwords;
+                bnd.sds_bo_id = _pipeline->_sdsSlab->_res.token_id;
+                bnd.sds_bo_gen = _pipeline->_sdsSlab->_res.token_generation;
+                bnd.sds_bo_kind = _pipeline->_sdsSlab->_res.token_kind;
+                bnd.sds_bo_flags = _pipeline->_sdsSlab->_res.token_flags;
+            }
+        } else if (useFp16Sds && _pipeline->_sdsSlabFp16 && _pipeline->_sdsVaFp16 != 0ULL && _pipeline->_sdsDwordsFp16 > 0u) {
+            if (sdsDevSt != nil &&
+                _pipeline->_sdsEpochFp16 == sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire)) {
+                nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlabFp16);
+                bnd.sds_va = _pipeline->_sdsVaFp16;
+                bnd.sds_dwords = _pipeline->_sdsDwordsFp16;
+                bnd.sds_bo_id = _pipeline->_sdsSlabFp16->_res.token_id;
+                bnd.sds_bo_gen = _pipeline->_sdsSlabFp16->_res.token_generation;
+                bnd.sds_bo_kind = _pipeline->_sdsSlabFp16->_res.token_kind;
+                bnd.sds_bo_flags = _pipeline->_sdsSlabFp16->_res.token_flags;
+            }
+        }""",
+    )
+    return text
 
 
 if __name__ == "__main__":
