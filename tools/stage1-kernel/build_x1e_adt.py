@@ -285,6 +285,7 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
             ("system-firmware-version", cstr("iBoot-13822.61.12")),
             ("booter-version", cstr("iBoot-13822.61.12")),
             ("chip-epoch", u32(0)),
+            ("x1e-boot-epoch", bytes(8)),
             ("mix-n-match-prevention-status", u32(0)),
         ])
         memmap_props = [

@@ -1,0 +1,34 @@
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1422,6 +1422,28 @@ PEGetUTCTimeOfDay(clock_sec_t * secs, clock_usec_t * usecs)
+ 	if (gIOPlatform) {
+ 		gIOPlatform->getUTCTimeOfDay(secs, &nsecs);
+ 	}
++	if (*secs == 0) {
++		static clock_sec_t s_boot_epoch = 0;
++		static bool s_boot_epoch_checked = false;
++		if (!s_boot_epoch_checked) {
++			s_boot_epoch_checked = true;
++			IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++			if (chosen != NULL) {
++				OSData *epoch_data = OSDynamicCast(OSData, chosen->getProperty("x1e-boot-epoch"));
++				if ((epoch_data != NULL) && (epoch_data->getLength() == sizeof(uint64_t))) {
++					uint64_t val = 0;
++					memcpy(&val, epoch_data->getBytesNoCopy(), sizeof(val));
++					if (val > 1577836800ULL) { /* >= 2020-01-01 */
++						s_boot_epoch = (clock_sec_t)val;
++					}
++				}
++				chosen->release();
++			}
++		}
++		if (s_boot_epoch != 0) {
++			uint64_t ns = 0;
++			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++			*secs = s_boot_epoch + (clock_sec_t)(ns / NSEC_PER_SEC);
++			nsecs = (clock_nsec_t)(ns % NSEC_PER_SEC);
++		}
++	}
+ 
+ 	assert(nsecs < NSEC_PER_SEC);
+ 	*usecs = nsecs / NSEC_PER_USEC;
