@@ -571,6 +571,52 @@ X1ENVMeBlock::adopt_controller()
         const uint8_t *id = static_cast<const uint8_t *>(ident.va);
         copy_trimmed(product_, sizeof(product_), id + 24, 40);
         copy_trimmed(revision_, sizeof(revision_), id + 64, 8);
+
+        // Enable NVMe APST (Autonomous Power State Transition) when supported (APSTA bit 0)
+        const uint8_t npss = id[263];
+        const uint8_t apsta = id[265];
+        if ((apsta & 1u) != 0 && npss > 0 && npss <= 31) {
+            uint8_t ps_shallow = 0, ps_deep = 0;
+            for (uint8_t ps = 1; ps <= npss; ps++) {
+                const uint32_t off = 2048u + (uint32_t)ps * 32u;
+                const uint8_t flags = id[off + 3];
+                const bool nops = ((flags >> 1) & 1u) != 0;
+                const uint32_t enlat = OSReadLittleInt32(id, off + 4);
+                const uint32_t exlat = OSReadLittleInt32(id, off + 8);
+                if (nops && (enlat + exlat) <= 15000u) {
+                    ps_shallow = ps;
+                }
+                if (nops && exlat <= 100000u) {
+                    ps_deep = ps;
+                }
+            }
+            if (ps_shallow != 0 || ps_deep != 0) {
+                if (ps_shallow == 0) {
+                    ps_shallow = ps_deep;
+                }
+                bzero(ident.va, kPageSize);
+                uint64_t *apst = static_cast<uint64_t *>(ident.va);
+                for (uint8_t ps = 0; ps <= npss; ps++) {
+                    const uint32_t off = 2048u + (uint32_t)ps * 32u;
+                    const bool nops = ((id[off + 3] >> 1) & 1u) != 0;
+                    if (!nops) {
+                        apst[ps] = ((uint64_t)100u << 8) | ((uint64_t)ps_shallow << 3);
+                    } else if (ps < ps_deep) {
+                        apst[ps] = ((uint64_t)2000u << 8) | ((uint64_t)ps_deep << 3);
+                    }
+                }
+                IOFlushProcessorCache(kernel_task, (IOVirtualAddress)ident.va, kPageSize);
+                __builtin_arm_dsb(0xf);
+                SQE fc = {};
+                fc.cdw0 = 0x09; // Set Features
+                fc.prp1 = ident.pa;
+                fc.cdw10 = 0x0Cu; // Autonomous Power State Transition
+                fc.cdw11 = 1u;    // APSTE = 1
+                const int frc = submit(admin_, fc, nullptr);
+                IOLog("[x1e-nvme] APST %s: npss=%u shallow=PS%u(100ms) deep=PS%u(2000ms) rc=%d\n",
+                      (frc == 0) ? "enabled" : "failed", npss, ps_shallow, ps_deep, frc);
+            }
+        }
     }
 
     // Identify Namespace 1
