@@ -669,6 +669,60 @@ bool hwSetup()
         xlog("link down or not WCN7850; giving up\n");
         return false;
     }
+    // Enable PCIe4 ASPM L1 + L1 PM Substates (L1.1/L1.2) + LTR on Root Port & WCN7850
+    auto findCap = [](Map &w, uint8_t capId) -> uint16_t {
+        if (!(w.r32(0x04) & (1u << 20))) return 0;
+        uint8_t p = static_cast<uint8_t>(w.r32(0x34) & 0xFCu);
+        for (int n = 0; n < 48 && p >= 0x40u; ++n) {
+            uint32_t hdr = w.r32(p);
+            if ((hdr & 0xFFu) == capId) return p;
+            p = static_cast<uint8_t>((hdr >> 8) & 0xFCu);
+        }
+        return 0;
+    };
+    auto findExtCap = [](Map &w, uint16_t extId) -> uint16_t {
+        uint16_t p = 0x100u;
+        for (int n = 0; n < 64 && p >= 0x100u && p < 0xFFCu; ++n) {
+            uint32_t hdr = w.r32(p);
+            if (hdr == 0 || hdr == 0xFFFFFFFFu) break;
+            if ((hdr & 0xFFFFu) == extId) return p;
+            p = static_cast<uint16_t>((hdr >> 20) & 0xFFCu);
+        }
+        return 0;
+    };
+    auto r16_32 = [](Map &w, uint16_t off) -> uint16_t {
+        uint32_t v = w.r32(off & ~3u);
+        return static_cast<uint16_t>((off & 2u) ? (v >> 16) : (v & 0xFFFFu));
+    };
+    auto w16_32 = [](Map &w, uint16_t off, uint16_t val) {
+        uint32_t a = off & ~3u;
+        uint32_t v = w.r32(a);
+        if (off & 2u) v = (v & 0x0000FFFFu) | (static_cast<uint32_t>(val) << 16);
+        else v = (v & 0xFFFF0000u) | val;
+        w.w32(a, v);
+    };
+    const uint16_t rpPcie = findCap(gDbi, 0x10u), epPcie = findCap(gCfg, 0x10u);
+    const uint16_t rpL1ss = findExtCap(gDbi, 0x001Eu), epL1ss = findExtCap(gCfg, 0x001Eu);
+    if (rpPcie && epPcie) {
+        if ((gDbi.r32(rpPcie + 0x24u) & (1u << 11)) && (gCfg.r32(epPcie + 0x24u) & (1u << 11))) {
+            w16_32(gDbi, rpPcie + 0x28u, r16_32(gDbi, rpPcie + 0x28u) | (1u << 10));
+            w16_32(gCfg, epPcie + 0x28u, r16_32(gCfg, epPcie + 0x28u) | (1u << 10));
+        }
+        w16_32(gDbi, rpPcie + 0x10u, r16_32(gDbi, rpPcie + 0x10u) & ~0x3u);
+        w16_32(gCfg, epPcie + 0x10u, r16_32(gCfg, epPcie + 0x10u) & ~0x3u);
+        if (rpL1ss && epL1ss) {
+            uint32_t common = gDbi.r32(rpL1ss + 0x04u) & gCfg.r32(epL1ss + 0x04u) & 0x0Fu;
+            if (common) {
+                gDbi.w32(rpL1ss + 0x08u, (gDbi.r32(rpL1ss + 0x08u) & ~0x0Fu) | common);
+                gCfg.w32(epL1ss + 0x08u, (gCfg.r32(epL1ss + 0x08u) & ~0x0Fu) | common);
+            }
+        }
+        if ((gDbi.r32(rpPcie + 0x0Cu) & (2u << 10)) && (gCfg.r32(epPcie + 0x0Cu) & (2u << 10))) {
+            w16_32(gDbi, rpPcie + 0x10u, (r16_32(gDbi, rpPcie + 0x10u) & ~0x3u) | 0x2u);
+            w16_32(gCfg, epPcie + 0x10u, (r16_32(gCfg, epPcie + 0x10u) & ~0x3u) | 0x2u);
+            xlog("PCIe4 ASPM L1%s enabled\n", (rpL1ss && epL1ss) ? "+L1SS" : "");
+        }
+    }
     // iATU ob0 = MEM identity window (W3 verified)
     if (!(gAtu.r32(0x4) & 0x80000000u)) {
         gAtu.w32(0x8, uint32_t(kMemWinBase));
