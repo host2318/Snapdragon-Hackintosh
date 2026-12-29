@@ -65,6 +65,9 @@ struct X1EPlatformShared {
     void (*volatile usb4QuiesceFn)(uint32_t quiesce);
     void (*volatile wifiPreSleepFn)(void);
     void (*volatile wifiPostWakeFn)(void);
+
+    // EC halt/restart/panic lock-free auto-fan reset (invoked strictly AFTER NVMe klog flush)
+    void (*volatile ecHaltResetFn)(void);
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()
