@@ -340,6 +340,11 @@ struct Telemetry {
     uint32_t traceHead                           = 0u;
     uint32_t traceCount                          = 0u;
     ClusterSmoother smoother                     = {};
+    uint64_t prevCpuBusy[12]                     = {};
+    uint64_t prevCpuIdle[12]                     = {};
+    uint32_t utilRing[kNumClusters][20]          = {};
+    uint32_t utilRingIdx                         = 0u;
+    uint32_t utilRingCount                       = 0u;
 
     void recordSlice(const uint32_t curLvls[kNumClusters], x1e_power::EffectiveMode mode, uint64_t nowNs) {
         ++govTicks;

@@ -1,0 +1,90 @@
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 1111111..2222222 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -262,15 +262,25 @@
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++static inline unsigned int
++x1e_cpu_cluster_idx(unsigned int cpu)
++{
++	if (ml_get_max_cpu_number() == 9U) {
++		return (cpu < 4U) ? 0U : ((cpu < 7U) ? 1U : 2U);
++	}
++	return cpu >> 2;
++}
++
+ static inline uint32_t
+ x1e_cluster_full_mask(unsigned int cl)
+ {
+ 	unsigned int max_cpu = ml_get_max_cpu_number();
++	if (max_cpu == 9U) {
++		return (cl == 0U) ? 0x00FU : ((cl == 1U) ? 0x070U : ((cl == 2U) ? 0x380U : 0U));
++	}
+ 	unsigned int base = cl * X1E_IDLE_CLUSTER_CPUS;
+ 	uint32_t mask = 0U;
+ 	for (unsigned int i = 0; i < X1E_IDLE_CLUSTER_CPUS; i++) {
+ 		if ((base + i) <= max_cpu) {
+-			mask |= (1U << i);
++			mask |= (1U << (base + i));
+ 		}
+ 	}
+ 	return mask;
+@@ -327,19 +337,19 @@
+ 	if ((mode == X1E_IDLE_MODE_OSI_CLUSTER || mode == X1E_IDLE_MODE_OSI_DOMAIN) &&
+ 	    cpu < X1E_IDLE_MAX_CLUSTER_CPUS) {
+-		unsigned int cl = cpu >> 2;
++		unsigned int cl = x1e_cpu_cluster_idx(cpu);
+ 		cpu_bit = 1U << cpu;
+ 		uint32_t c_full = x1e_cluster_full_mask(cl);
+ 		uint32_t d_full = x1e_domain_full_mask();
+ 
+ 		os_atomic_store(&x1e_idle_deadlines[cpu], cdp->rtcPop, release);
+ 		uint32_t mask = os_atomic_or(&x1e_domain_idle_mask, cpu_bit, acq_rel);
+ 		entered_osi_mask = true;
+ 
+-		if (c_full != 0U && (((mask >> (cl * X1E_IDLE_CLUSTER_CPUS)) & c_full) == c_full)) {
+-			uint64_t c_dls[4];
+-			unsigned int base = cl * X1E_IDLE_CLUSTER_CPUS;
+-			for (unsigned int i = 0; i < 4U; i++) {
++		if (c_full != 0U && ((mask & c_full) == c_full)) {
++			uint64_t c_dls[4] = { UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX };
++			unsigned int slot = 0U;
++			for (unsigned int i = 0; i < X1E_IDLE_MAX_CLUSTER_CPUS && slot < 4U; i++) {
+ 				if ((c_full & (1U << i)) != 0U) {
+-					c_dls[i] = os_atomic_load(&x1e_idle_deadlines[base + i], acquire);
+-				} else {
+-					c_dls[i] = UINT64_MAX;
++					c_dls[slot++] = os_atomic_load(&x1e_idle_deadlines[i], acquire);
+ 				}
+ 			}
+ 			cluster_rem = x1e_psci_cluster_min_remaining(c_dls, before);
+@@ -680,7 +690,7 @@
+ 		tot_we += we; tot_wt += wt;
+ 		tot_sk += sk; tot_er += er;
+ 		if (i < X1E_IDLE_MAX_CLUSTER_CPUS) {
+-			unsigned int cl = i >> 2;
++			unsigned int cl = x1e_cpu_cluster_idx(i);
+ 			cl_pe[cl] += pe; cl_pt[cl] += pt;
+ 			cl_ce[cl] += ce; cl_we[cl] += we;
+ 			cl_wt[cl] += wt; cl_er[cl] += er;
+@@ -1755,6 +1765,7 @@
+ 	if (cpu == cpu_number()) {
+ 		/* Current CPU is already running, just needs initialization */
+ 		cpu_machine_init();
++		os_atomic_andnot(&cpu_data_ptr->cpu_signal, SIGPdisabled, acq_rel);
+ 		configure_coresight_registers(cpu_data_ptr);
+ 	} else {
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 1111111..2222222 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -800,6 +800,7 @@
+ ml_cpu_up(void)
+ {
+ 	cpu_data_t *cpu_data_ptr = getCpuDatap();
++	os_atomic_andnot(&cpu_data_ptr->cpu_signal, SIGPdisabled, acq_rel);
+ 
+ 	os_atomic_or(&cpu_data_ptr->cpu_flags, StartedState, relaxed);
+ 	atomic_bit_set(&ml_cpu_up_processors, cpu_data_ptr->cpu_number, memory_order_release);

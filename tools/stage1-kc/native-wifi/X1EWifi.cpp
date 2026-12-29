@@ -1273,17 +1273,18 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_plist, CTLTYPE_OPAQUE | CTLFLAG_RD 
                   (void *)"org.x1e.wifi.supplicant.plist", 0, addonFileSysctl, "", "X1E W5: launchd job for the supplicant");
 
 // W9/W10: non-root readable telemetry snapshot (worker updates under lock; sysctl only copies).
-char gStatsText[2048] = "initializing\n";
-size_t gStatsLen = 13;
+constexpr size_t kStatsTextCap = 2048;
+char *gStatsText = nullptr;
+size_t gStatsLen = 0;
 IOSimpleLock *gStatsLock = nullptr;
 
 int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     if (req->newptr)
         return EPERM;
-    if (!gStatsLock)
+    if (!gStatsLock || !gStatsText)
         return ENOENT;
-    char copy[sizeof(gStatsText)];
+    char copy[kStatsTextCap];
     IOSimpleLockLock(gStatsLock);
     const size_t n = gStatsLen < sizeof(copy) ? gStatsLen : sizeof(copy);
     memcpy(copy, gStatsText, n);
@@ -1296,7 +1297,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_stats, CTLTYPE_OPAQUE | CTLFLAG_RD 
 void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint64_t cpuMs, uint64_t stepMs,
                          uint64_t maxStepUs, uint64_t rounds, uint64_t yields, uint32_t framesDelta, uint64_t irqsDelta)
 {
-    if (!gStatsLock)
+    if (!gStatsLock || !gStatsText)
         return;
     char link[128] = {}, txr[160] = {}, rxs[240] = {}, rings[240] = {};
     nw_wifi_link_state(link, sizeof(link));
@@ -1335,7 +1336,7 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
     const uint64_t wakeCalls = __atomic_load_n(&gWakeCalls, __ATOMIC_RELAXED);
     const uint64_t wakeSkipped = __atomic_load_n(&gWakeSkipped, __ATOMIC_RELAXED);
     const uint64_t avgBatchTenths = txq.batches ? (txq.batch_packets * 10ULL) / txq.batches : 0ULL;
-    char buf[sizeof(gStatsText)];
+    char buf[kStatsTextCap];
     const int n = snprintf(
         buf, sizeof(buf),
         "irq: want=%u attached=%u storm_fallback=%u intid=%u rb=%#x router=%#llx count=%llu bits=%#x empty=%u msi_delivered=%llu\n"
@@ -1382,7 +1383,7 @@ void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint
         rxs[0] ? rxs : "(none)", rings[0] ? rings : "(none)");
     if (n <= 0)
         return;
-    const size_t len = static_cast<size_t>(n) < sizeof(gStatsText) ? static_cast<size_t>(n) : sizeof(gStatsText) - 1;
+    const size_t len = static_cast<size_t>(n) < kStatsTextCap ? static_cast<size_t>(n) : kStatsTextCap - 1;
     IOSimpleLockLock(gStatsLock);
     memcpy(gStatsText, buf, len);
     gStatsText[len] = '\0';
@@ -1418,6 +1419,11 @@ void worker(void *, wait_result_t)
     xlog("worker: nw_wifi_start\n");
     gControlLock = IOLockAlloc();
     gStatsLock = IOSimpleLockAlloc();
+    if (auto *p = static_cast<char *>(IOMallocZeroData(kStatsTextCap))) {
+        memcpy(p, "initializing\n", 14);
+        gStatsLen = 13;
+        gStatsText = p;
+    }
     nw_wifi_set_platform(&gPlat);
     nw_wifi_set_events(&gEvents);
     gCtl.context = nullptr;

@@ -421,10 +421,6 @@ static void usbU3GuardianThread(void *, wait_result_t)
             uint32_t p2 = mmioRead32(base, p2Off);
             if ((p2 & 1u) != 0u)
                 anyConnected = true;
-#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
-            if (hasP0Pair && kControllers[i].busNum == 2u)
-                p0Root::p0Idle(p1 == 0x0e0002a0u && p2 == 0x0e0002a0u);
-#endif
             if ((p2 & 3u) == 3u && (((p2 >> 5) & 0xfu) == 3u)) {
                 uint32_t wr0 = (p2 & 0x0E000200u) | (1u << 16); // LWS=1, PLS=0 (U0)
                 mmioWrite32(base, p2Off, wr0);
@@ -435,11 +431,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
                 }
             }
         }
-#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
-        IOSleep(anyResuming ? 5 : (anyConnected ? 50 : (hasP0Pair ? 25 : 100)));
-#else
         IOSleep(anyResuming ? 5 : (anyConnected ? 50 : 100));
-#endif
     }
 }
 

@@ -1595,13 +1595,8 @@ static volatile uint32_t gX1EClusterCurKhz[3] = { 3417600u, 3417600u, 3417600u }
 static volatile uint32_t gX1EClusterUtil1s[3] = { 0u, 0u, 0u };
 static uint32_t gX1EClusterHoldTicks[3] = { 0u, 0u, 0u };
 static uint32_t gX1EClusterDownDiv[3] = { 0u, 0u, 0u };
-static uint64_t gX1EPrevCpuBusy[12] = {};
-static uint64_t gX1EPrevCpuIdle[12] = {};
 static bool gX1EPerCpuInit = false;
 static constexpr uint32_t kX1EUtilWinTicks = 20u; // 20 * 50 ms = 1.0 s
-static uint32_t gX1EUtilRing[3][kX1EUtilWinTicks] = {};
-static uint32_t gX1EUtilRingIdx = 0u;
-static uint32_t gX1EUtilRingCount = 0u;
 
 static IOLock *gX1ETsensLock = nullptr;
 static IOMemoryMap *gX1ETsensMaps[x1e_tsens::kNumControllers] = {};
@@ -2113,35 +2108,35 @@ static void x1eCpuGovTick(thread_call_param_t, thread_call_param_t)
 
     uint32_t lastTotalBusyPct = 0u;
     if (gov == 3) {
+        auto *tel = x1eCpuTelemetry();
+        if (!tel) return;
         const x1e_cputopo::Topology topo = x1eDetectedTopology();
         x1e_cputopo::SampleResult sample = x1e_cputopo::sampleClusters(
-            topo.map, x1e_get_cpu_busy_idle, gX1EPrevCpuBusy, gX1EPrevCpuIdle, gX1EPerCpuInit);
+            topo.map, x1e_get_cpu_busy_idle, tel->prevCpuBusy, tel->prevCpuIdle, gX1EPerCpuInit);
         const uint32_t *maxU = sample.maxU;
         const uint32_t *sumU = sample.sumU;
         if (sample.ok && gX1EPerCpuInit) {
-            uint32_t rIdx = gX1EUtilRingIdx;
-            gX1EUtilRingIdx = (rIdx + 1u) % kX1EUtilWinTicks;
-            if (gX1EUtilRingCount < kX1EUtilWinTicks)
-                gX1EUtilRingCount++;
+            uint32_t rIdx = tel->utilRingIdx;
+            tel->utilRingIdx = (rIdx + 1u) % kX1EUtilWinTicks;
+            if (tel->utilRingCount < kX1EUtilWinTicks)
+                tel->utilRingCount++;
             uint32_t peakMaxU = 0u;
             for (uint32_t d = 0; d < 3u; ++d) {
                 if (maxU[d] > peakMaxU) peakMaxU = maxU[d];
-                gX1EUtilRing[d][rIdx] = sample.avgU[d];
+                tel->utilRing[d][rIdx] = sample.avgU[d];
                 uint32_t acc = 0u;
-                for (uint32_t k = 0; k < gX1EUtilRingCount; ++k)
-                    acc += gX1EUtilRing[d][k];
+                for (uint32_t k = 0; k < tel->utilRingCount; ++k)
+                    acc += tel->utilRing[d][k];
                 __atomic_store_n(&gX1EClusterUtil1s[d],
-                                 gX1EUtilRingCount ? (acc / gX1EUtilRingCount) : 0u,
+                                 tel->utilRingCount ? (acc / tel->utilRingCount) : 0u,
                                  __ATOMIC_RELAXED);
             }
             if (shared)
                 __atomic_store_n(&shared->cpuMaxClusterUtil, peakMaxU, __ATOMIC_RELAXED);
 
-            auto *tel = x1eCpuTelemetry();
             uint32_t filtMaxU[3] = { maxU[0], maxU[1], maxU[2] };
             uint32_t filtSumU[3] = { sumU[0], sumU[1], sumU[2] };
-            if (tel)
-                tel->smoother.filter(pwrMode, maxU, sumU, filtMaxU, filtSumU);
+            tel->smoother.filter(pwrMode, maxU, sumU, filtMaxU, filtSumU);
 
             uint32_t totalBusyPct = filtSumU[0] + filtSumU[1] + filtSumU[2];
             lastTotalBusyPct = totalBusyPct;
@@ -2285,10 +2280,11 @@ static int x1eCpuFreqGovSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
         }
         if (val == 3) {
             gX1EPerCpuInit = false;
-            gX1EUtilRingIdx = 0u;
-            gX1EUtilRingCount = 0u;
-            if (auto *tel = x1eCpuTelemetry())
+            if (auto *tel = x1eCpuTelemetry()) {
+                tel->utilRingIdx = 0u;
+                tel->utilRingCount = 0u;
                 tel->smoother.reset();
+            }
         }
         if (!gX1ECpuGovCall)
             gX1ECpuGovCall = thread_call_allocate(x1eCpuGovTick, nullptr);
