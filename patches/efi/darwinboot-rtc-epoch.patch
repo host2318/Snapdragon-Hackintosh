@@ -1,31 +1,29 @@
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
-@@ -287,9 +287,20 @@
-   return Found ? EFI_SUCCESS : EFI_LOAD_ERROR;
+@@ -285,8 +285,21 @@
  }
  
-+STATIC
+ STATIC
 +UINT64
 +EfiTimeToEpoch (CONST EFI_TIME *T)
 +{
-+  INT64  Y   = (INT64)T->Year - (T->Month <= 2 ? 1 : 0);
-+  INT64  Era = (Y >= 0 ? Y : Y - 399) / 400;
-+  UINT64 Yoe = (UINT64)(Y - Era * 400);
-+  UINT64 Doy = (153 * (T->Month + (T->Month > 2 ? -3 : 9)) + 2) / 5 + T->Day - 1;
-+  UINT64 Doe = Yoe * 365 + Yoe / 4 - Yoe / 100 + Doy;
++  INT64  Y    = (INT64)T->Year - (T->Month <= 2 ? 1 : 0);
++  INT64  Era  = (Y >= 0 ? Y : Y - 399) / 400;
++  UINT64 Yoe  = (UINT64)(Y - Era * 400);
++  UINT64 Doy  = (153 * (T->Month + (T->Month > 2 ? -3 : 9)) + 2) / 5 + T->Day - 1;
++  UINT64 Doe  = Yoe * 365 + Yoe / 4 - Yoe / 100 + Doy;
 +  INT64  Days = Era * 146097 + (INT64)Doe - 719468;
 +  return (UINT64)Days * 86400ULL + (UINT64)T->Hour * 3600ULL + (UINT64)T->Minute * 60ULL + (UINT64)T->Second;
 +}
 +
- STATIC
++STATIC
  BOOLEAN
 -AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExcludedOffset, UINTN *ExcludedCapacity, UINTN *InputsOffset)
 +AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExcludedOffset, UINTN *ExcludedCapacity, UINTN *InputsOffset, UINTN *EpochOffset)
  {
    UINT32 Properties;
    UINT32 Children;
-@@ -303,6 +314,7 @@
-   UINTN  MemoryCandidate;
+@@ -301,6 +314,7 @@
    UINTN  ExcludedCandidate;
    UINTN  ExcludedLength;
    UINTN  InputsCandidate;
@@ -33,7 +31,7 @@
    CONST UINT8 *Name;
    UINTN  NameLength;
  
-@@ -315,6 +327,7 @@
+@@ -314,6 +328,7 @@
    ExcludedCandidate = MAX_UINTN;
    ExcludedLength = 0;
    InputsCandidate = MAX_UINTN;
@@ -41,8 +39,7 @@
    if ((Depth > 64) || (Size - *Offset < 8)) { return FALSE; }
    Properties = U32 (Data + *Offset);
    Children = U32 (Data + *Offset + 4);
-@@ -370,6 +383,11 @@
-       if ((InputsCandidate != MAX_UINTN) || (Length != DARWIN_INPUT_COUNT * DARWIN_INPUT_RECORD_SIZE) ||
+@@ -368,6 +383,10 @@
            !IsZeroBuffer (Data + *Offset, Length)) { return FALSE; }
        InputsCandidate = *Offset;
      }
@@ -53,8 +50,7 @@
      *Offset += Length;
      if (ALIGN_VALUE (*Offset, 4) > Size) { return FALSE; }
      *Offset = ALIGN_VALUE (*Offset, 4);
-@@ -409,9 +427,13 @@
-   if (InputsCandidate != MAX_UINTN) {
+@@ -406,9 +425,13 @@
      if ((Path != 1) || (*InputsOffset != MAX_UINTN)) { return FALSE; }
      *InputsOffset = InputsCandidate;
    }
@@ -69,15 +65,15 @@
    }
    return TRUE;
  }
-@@ -822,6 +844,7 @@
+@@ -823,6 +846,7 @@
    UINTN                           InputsOffset;
    UINTN                           OutsideOffset;
    UINTN                           OutsideCapacity;
 +  UINTN                           EpochOffset;
    UINTN                           OutsideCount;
-   UINTN                           OutsideBytes;
-   UINT64                          TreeAddress;
-@@ -887,9 +910,10 @@
+   UINT64                          OutsideBytes;
+   DARWIN_LOADER_INPUT             Inputs[DARWIN_INPUT_COUNT];
+@@ -891,8 +915,9 @@
    InputsOffset = MAX_UINTN;
    OutsideOffset = MAX_UINTN;
    OutsideCapacity = 0;
@@ -88,19 +84,19 @@
    if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
    if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
    if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
-@@ -1069,6 +1093,14 @@
-     for (Index = 0; Index < ExcludedCount; Index++) {
+@@ -1068,6 +1093,15 @@
        Print (L"DARWINBOOT: excluded 0x%lx + 0x%lx\n", DarwinRangeBase (Excluded, Index), DarwinRangeSize (Excluded, Index));
      }
-+  }
+   }
 +  if (EpochOffset != MAX_UINTN) {
 +    EFI_TIME Now;
-+    if (!EFI_ERROR (gRT->GetTime (&Now, NULL)) && (Now.Year >= 2020)) {
++    if (!EFI_ERROR (gST->RuntimeServices->GetTime (&Now, NULL)) && (Now.Year >= 2020)) {
 +      UINT64 Epoch = EfiTimeToEpoch (&Now);
 +      CopyMem ((UINT8 *)(UINTN)(TreeAddress + EpochOffset), &Epoch, sizeof (Epoch));
 +      Print (L"DARWINBOOT: rtc epoch=%lu (%04u-%02u-%02u %02u:%02u:%02u UTC)\n",
 +             Epoch, Now.Year, Now.Month, Now.Day, Now.Hour, Now.Minute, Now.Second);
 +    }
-   }
++  }
    Print (L"DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
           Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]);
+   Print (L"DARWINBOOT: command line: %a\n", CommandLine);

@@ -1,6 +1,6 @@
 --- a/iokit/Kernel/IOPlatformExpert.cpp
 +++ b/iokit/Kernel/IOPlatformExpert.cpp
-@@ -1422,6 +1422,28 @@ PEGetUTCTimeOfDay(clock_sec_t * secs, clock_usec_t * usecs)
+@@ -1423,6 +1423,31 @@
  	if (gIOPlatform) {
  		gIOPlatform->getUTCTimeOfDay(secs, &nsecs);
  	}
@@ -15,7 +15,7 @@
 +				if ((epoch_data != NULL) && (epoch_data->getLength() == sizeof(uint64_t))) {
 +					uint64_t val = 0;
 +					memcpy(&val, epoch_data->getBytesNoCopy(), sizeof(val));
-+					if (val > 1577836800ULL) { /* >= 2020-01-01 */
++					if (val > 1577836800ULL) {
 +						s_boot_epoch = (clock_sec_t)val;
 +					}
 +				}
