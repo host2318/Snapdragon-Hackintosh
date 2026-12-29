@@ -46,7 +46,8 @@ inline const char *readSocSerial(Read rd, uint32_t &serial)
         if (n-tail < 100) return "short-socinfo";
         const uint32_t fmt = rd(base+start);
         if (fmt < 10 || fmt > 0xffff) return "bad-format";
-        if (rd(base+start+4) != 555) return "wrong-soc";
+        const uint32_t socId = rd(base+start+4);
+        if (socId != 555u && socId != 615u) return "wrong-soc";
         value = rd(base+start+96);
         if (!value || value == 0xffffffffu) return "bad-serial";
     }
