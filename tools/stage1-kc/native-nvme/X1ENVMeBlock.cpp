@@ -469,52 +469,6 @@ X1ENVMeBlock::adopt_controller()
         if ((ssd_cmd & 0x6) != 0x6) {
             ssd.w16(4, ssd_cmd | 0x6);
         }
-        // Enable PCIe ASPM L1 + L1 PM Substates (L1.1/L1.2) + LTR on Root Port & NVMe SSD
-        auto findCap = [](Mapping &w, uint8_t capId) -> uint16_t {
-            if (!(w.r16(0x06) & 0x10u)) return 0;
-            uint8_t p = static_cast<uint8_t>(w.r16(0x34) & 0xFCu);
-            for (int n = 0; n < 48 && p >= 0x40u; ++n) {
-                uint16_t hdr = w.r16(p);
-                if ((hdr & 0xFFu) == capId) return p;
-                p = static_cast<uint8_t>((hdr >> 8) & 0xFCu);
-            }
-            return 0;
-        };
-        auto findExtCap = [](Mapping &w, uint16_t extId) -> uint16_t {
-            uint16_t p = 0x100u;
-            for (int n = 0; n < 64 && p >= 0x100u && p < 0xFFCu; ++n) {
-                uint32_t hdr = w.r32(p);
-                if (hdr == 0 || hdr == 0xFFFFFFFFu) break;
-                if ((hdr & 0xFFFFu) == extId) return p;
-                p = static_cast<uint16_t>((hdr >> 20) & 0xFFCu);
-            }
-            return 0;
-        };
-        const uint16_t rpPcie = findCap(rp, 0x10u), ssdPcie = findCap(ssd, 0x10u);
-        const uint16_t rpL1ss = findExtCap(rp, 0x001Eu), ssdL1ss = findExtCap(ssd, 0x001Eu);
-        if (rpPcie && ssdPcie) {
-            // Enable LTR if both support it (DevCap2 bit 11 -> DevCtl2 bit 10)
-            if ((rp.r32(rpPcie + 0x24u) & (1u << 11)) && (ssd.r32(ssdPcie + 0x24u) & (1u << 11))) {
-                rp.w16(rpPcie + 0x28u, rp.r16(rpPcie + 0x28u) | (1u << 10));
-                ssd.w16(ssdPcie + 0x28u, ssd.r16(ssdPcie + 0x28u) | (1u << 10));
-            }
-            // Clear ASPM before programming L1SS
-            rp.w16(rpPcie + 0x10u, rp.r16(rpPcie + 0x10u) & ~0x3u);
-            ssd.w16(ssdPcie + 0x10u, ssd.r16(ssdPcie + 0x10u) & ~0x3u);
-            if (rpL1ss && ssdL1ss) {
-                uint32_t common = rp.r32(rpL1ss + 0x04u) & ssd.r32(ssdL1ss + 0x04u) & 0x0Fu;
-                if (common) {
-                    rp.w32(rpL1ss + 0x08u, (rp.r32(rpL1ss + 0x08u) & ~0x0Fu) | common);
-                    ssd.w32(ssdL1ss + 0x08u, (ssd.r32(ssdL1ss + 0x08u) & ~0x0Fu) | common);
-                }
-            }
-            // Enable ASPM L1 (bit 1) on Root Port & Endpoint
-            if ((rp.r32(rpPcie + 0x0Cu) & (2u << 10)) && (ssd.r32(ssdPcie + 0x0Cu) & (2u << 10))) {
-                rp.w16(rpPcie + 0x10u, (rp.r16(rpPcie + 0x10u) & ~0x3u) | 0x2u);
-                ssd.w16(ssdPcie + 0x10u, (ssd.r16(ssdPcie + 0x10u) & ~0x3u) | 0x2u);
-                IOLog("[x1e-nvme] PCIe6 ASPM L1%s enabled\n", (rpL1ss && ssdL1ss) ? "+L1SS" : "");
-            }
-        }
         const uint64_t bar0 = ((uint64_t)ssd.r32(0x14) << 32) | (ssd.r32(0x10) & ~0xfULL);
         if (!bar0 || !bar_.map_io(bar0, 0x2000)) {
             IOLog("[x1e-nvme] cannot map BAR0 0x%llx\n", bar0);
