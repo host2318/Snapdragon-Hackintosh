@@ -100,6 +100,7 @@ static constexpr uint32_t kAppsSmmuBytes = 0x100000u; // 1 MiB (qcom,x1e80100-sm
 static constexpr uint32_t kDwc3ProbeBytes = 0x10000u;
 static constexpr uint32_t kXhciWindowBytes = 0x8000u;
 static constexpr uint32_t kDwc3Gctl = 0xC110u;
+static constexpr uint32_t kDwc3Guctl1 = 0xC11Cu;
 static constexpr uint32_t kDwc3Gsnpsid = 0xC120u;
 static constexpr uint32_t kDwc3Guctl = 0xC12Cu;
 static constexpr uint32_t kDwc3Gusb2PhyCfg = 0xC200u;
@@ -1700,7 +1701,7 @@ void X1EUsbManager::logUsbDiagnostics(const char *tag)
                     uint64_t erdp = ((uint64_t)mmioRead32(base, irBase + 0x18u) |
                                     ((uint64_t)mmioRead32(base, irBase + 0x1Cu) << 32)) & ~0xfULL;
                     IOLog("[x1e-usb]     %s IR[%u]: IMAN=%#x ERDP=%#llx\n", desc.name, ir, iman, (unsigned long long)erdp);
-                    if (erdp >= 0x880000000ULL && erdp < 0xA80000000ULL) {
+                    if (erdp >= 0x880000000ULL && erdp < 0x1000000000ULL) {
                         uint64_t pagePa = erdp & ~0xfffULL;
                         if (IOMemoryDescriptor *emd = IOMemoryDescriptor::withPhysicalAddress(pagePa, 4096u, kIODirectionIn)) {
                             if (IOMemoryMap *emap = emd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly)) {
@@ -1851,6 +1852,79 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_irq_stats,
                   CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0,
                   x1eUsbIrqStatsSysctl, "A", "X1E DWC3 xHCI GICv3 SPI interrupt counters and storm status");
 
+static int x1eUsbDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char text[2048];
+    size_t off = 0;
+    for (uint32_t i = 0; i < 3u; ++i) {
+        const auto &desc = kControllers[i];
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(desc.phys, kDwc3ProbeBytes, kIODirectionIn);
+        if (!md) continue;
+        IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+        md->release();
+        if (!map) continue;
+        volatile uint32_t *base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+        const uint32_t capLen = mmioRead32(base, 0x00u) & 0xffu;
+        const uint32_t rtsOff = mmioRead32(base, 0x18u) & ~0x1fu;
+        const uint32_t cmd = (capLen >= 0x20u && capLen <= 0x100u) ? mmioRead32(base, capLen + 0x00u) : 0u;
+        const uint32_t sts = (capLen >= 0x20u && capLen <= 0x100u) ? mmioRead32(base, capLen + 0x04u) : 0u;
+        const uint32_t p1 = (capLen >= 0x20u && capLen <= 0x100u) ? mmioRead32(base, capLen + 0x400u) : 0u;
+        const uint32_t p2 = (capLen >= 0x20u && capLen <= 0x100u) ? mmioRead32(base, capLen + 0x410u) : 0u;
+        const uint32_t gctl = mmioRead32(base, kDwc3Gctl);
+        const uint32_t guctl1 = mmioRead32(base, kDwc3Guctl1);
+        const uint32_t grx = mmioRead32(base, 0xC10Cu);
+        const uint32_t phy2 = mmioRead32(base, kDwc3Gusb2PhyCfg);
+        const uint32_t pipe3 = mmioRead32(base, kDwc3Gusb3PipeCtl);
+        int n = snprintf(text + off, sizeof(text) - off,
+                         "b%u cmd=%x sts=%x p1=%x p2=%x gctl=%x gu1=%x grx=%x phy2=%x pipe3=%x",
+                         desc.busNum, cmd, sts, p1, p2, gctl, guctl1, grx, phy2, pipe3);
+        if (n > 0 && static_cast<size_t>(n) < sizeof(text) - off) off += static_cast<size_t>(n);
+        if (rtsOff >= 0x20u && rtsOff <= kXhciWindowBytes - 0x80u) {
+            for (uint32_t ir = 0; ir < 2u; ++ir) {
+                const uint32_t irBase = rtsOff + 0x20u + ir * 0x20u;
+                const uint32_t iman = mmioRead32(base, irBase + 0x00u);
+                const uint64_t erdp = ((uint64_t)mmioRead32(base, irBase + 0x18u) |
+                                      ((uint64_t)mmioRead32(base, irBase + 0x1Cu) << 32)) & ~0xfULL;
+                n = snprintf(text + off, sizeof(text) - off, " ir%u(im=%x erdp=%llx",
+                             ir, iman, static_cast<unsigned long long>(erdp));
+                if (n > 0 && static_cast<size_t>(n) < sizeof(text) - off) off += static_cast<size_t>(n);
+                if (erdp >= 0x880000000ULL && erdp < 0x1000000000ULL) {
+                    const uint64_t pagePa = erdp & ~0xfffULL;
+                    if (IOMemoryDescriptor *emd = IOMemoryDescriptor::withPhysicalAddress(pagePa, 4096u, kIODirectionIn)) {
+                        if (IOMemoryMap *emap = emd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly)) {
+                            const XhciTrb *trbs = reinterpret_cast<const XhciTrb *>(emap->getVirtualAddress());
+                            const uint32_t cur = static_cast<uint32_t>((erdp - pagePa) / 16u) & 255u;
+                            for (uint32_t back = 8u; back >= 1u; --back) {
+                                const uint32_t k = (cur + 256u - back) & 255u;
+                                if (!trbs[k].param && !trbs[k].status && !trbs[k].control) continue;
+                                const uint32_t t = (trbs[k].control >> 10) & 0x3fu;
+                                const uint32_t cc = (trbs[k].status >> 24) & 0xffu;
+                                const uint32_t s = (trbs[k].control >> 24) & 0xffu;
+                                const uint32_t e = (trbs[k].control >> 16) & 0x1fu;
+                                n = snprintf(text + off, sizeof(text) - off, " %u:%u/%u.%u", t, cc, s, e);
+                                if (n > 0 && static_cast<size_t>(n) < sizeof(text) - off) off += static_cast<size_t>(n);
+                            }
+                            emap->release();
+                        }
+                        emd->release();
+                    }
+                }
+                n = snprintf(text + off, sizeof(text) - off, ")");
+                if (n > 0 && static_cast<size_t>(n) < sizeof(text) - off) off += static_cast<size_t>(n);
+            }
+        }
+        n = snprintf(text + off, sizeof(text) - off, "\n");
+        if (n > 0 && static_cast<size_t>(n) < sizeof(text) - off) off += static_cast<size_t>(n);
+        map->release();
+    }
+    if (off >= sizeof(text)) off = sizeof(text) - 1u;
+    text[off] = 0;
+    return SYSCTL_OUT(req, text, off + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_usb_diag,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0,
+                  x1eUsbDiagSysctl, "A", "X1E DWC3 xHCI live register & recent Event Ring TRB snapshot");
+
 bool X1EUsbManager::start(IOService *provider)
 {
     if (!IOService::start(provider))
@@ -1865,6 +1939,7 @@ bool X1EUsbManager::start(IOService *provider)
         sysctl_register_oid(&sysctl__debug_x1e_usb_rx);
         sysctl_register_oid(&sysctl__debug_x1e_usb_irq);
         sysctl_register_oid(&sysctl__debug_x1e_usb_irq_stats);
+        sysctl_register_oid(&sysctl__debug_x1e_usb_diag);
     }
 
     uint32_t enableHost = 1;
@@ -2019,6 +2094,15 @@ bool X1EUsbManager::start(IOService *provider)
             uint32_t guctl = mmioRead32(base, kDwc3Guctl);
             if (!(guctl & (1u << 14)))
                 mmioWrite32(base, kDwc3Guctl, guctl | (1u << 14));
+            // Disable HS/SS parkmode pipelining (DWC3_GUCTL1_PARKMODE_DISABLE_HS=bit16, _SS=bit17)
+            // after usbRx::attempt() (which verifies the boot GUCTL1=0x81601808 value).
+            // Prevents cc=4 (USB Transaction Error) / EOF2 violations with external hubs (05e3:0610/0626).
+            uint32_t guctl1 = mmioRead32(base, kDwc3Guctl1);
+            uint32_t newGuctl1 = guctl1 | (1u << 16) | (1u << 17);
+            if (newGuctl1 != guctl1) {
+                mmioWrite32(base, kDwc3Guctl1, newGuctl1);
+                IOLog("[x1e-usb]   %s GUCTL1 %#x -> %#x (parkmode off HS/SS)\n", desc.name, guctl1, newGuctl1);
+            }
 
             // Ensure xHCI is cleanly halted before SMMU route switch and AppleUSBXHCI::start().
             if ((usbcmd & 1u) || !(usbsts & 1u)) {

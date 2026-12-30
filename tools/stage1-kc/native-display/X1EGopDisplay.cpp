@@ -6103,7 +6103,7 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_sleep_stats,
 
 
 // Campaign B1: Qualcomm X1E80100 GCC (0x00100000) 空闲 GDSC 分级门控与实时遥测
-static volatile uint32_t gX1EBoardGdscMode = 3u; // 默认 3 (已实机验证 UFS+USB 12路 GDSC 全收放 0 超时)，可 boot-arg/sysctl 热退回 0..2
+static volatile uint32_t gX1EBoardGdscMode = 2u; // 默认 2 (保留 USB 控制器与 PHY GDSC 供电，防止 s2idle 醒后三口 USB 全灭 phy-off)；可 sysctl 热切 0..3
 static volatile uint64_t gX1EBoardGdscSleepCnt = 0ULL;
 static x1e_board_pwr::GdscSleepState gX1EBoardGdscLast = {};
 
