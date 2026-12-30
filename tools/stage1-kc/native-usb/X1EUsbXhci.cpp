@@ -105,6 +105,7 @@ static constexpr uint32_t kDwc3Gsnpsid = 0xC120u;
 static constexpr uint32_t kDwc3Guctl = 0xC12Cu;
 static constexpr uint32_t kDwc3Gusb2PhyCfg = 0xC200u;
 static constexpr uint32_t kDwc3Gusb3PipeCtl = 0xC2C0u;
+static constexpr uint32_t kDwc3Gfladj = 0xC630u;
 
 static inline uint32_t mmioRead32(volatile uint32_t *base, uint32_t off)
 {
@@ -1436,11 +1437,20 @@ public:
     {
         const auto *shared = x1ePlatformShared();
         const int mode = shared ? __atomic_load_n(&shared->displayTouchMode, __ATOMIC_ACQUIRE) : 0;
-        if (speed == 1 && mode && hasRootHub()) {
+        const bool rh = hasRootHub();
+        const bool rhd = hasRootHub(true);
+        static uint32_t factoryLogs = 0;
+        const uint32_t n = __atomic_fetch_add(&factoryLogs, 1u, __ATOMIC_RELAXED);
+        if (n < 64u || (flags && n < 128u)) {
+            IOLog("X1EUsbFactory speed=%u addr=%u flags=%#x mode=%d rh=%u rhd=%u\n",
+                  speed, address, flags, mode, unsigned(rh), unsigned(rhd));
+        }
+        if (speed == 1 && mode && rh) {
             if (auto *device = X1EUsbTouchDevice::create(this, speed, address)) return device;
         }
         // A nonzero flags argument requires the original controller factory.
-        if (!flags && speed >= 1u && speed <= 4u && hasRootHub(true)) {
+        // speed is 0-indexed (0=LS 1.5Mbps, 1=FS 12Mbps, 2=HS 480Mbps, 3=SS 5Gbps, 4=SSP 10Gbps).
+        if (!flags && speed <= 4u && rhd) {
             if (auto *device = X1EUsbTouchDevice::create(this, speed, address)) return device;
         }
         return AppleUSBXHCI::opaque299_226219(speed, address, flags);
@@ -1871,13 +1881,15 @@ static int x1eUsbDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
         const uint32_t p1 = (capLen >= 0x20u && capLen <= 0x100u) ? mmioRead32(base, capLen + 0x400u) : 0u;
         const uint32_t p2 = (capLen >= 0x20u && capLen <= 0x100u) ? mmioRead32(base, capLen + 0x410u) : 0u;
         const uint32_t gctl = mmioRead32(base, kDwc3Gctl);
+        const uint32_t guctl = mmioRead32(base, kDwc3Guctl);
         const uint32_t guctl1 = mmioRead32(base, kDwc3Guctl1);
+        const uint32_t gfladj = mmioRead32(base, kDwc3Gfladj);
         const uint32_t grx = mmioRead32(base, 0xC10Cu);
         const uint32_t phy2 = mmioRead32(base, kDwc3Gusb2PhyCfg);
         const uint32_t pipe3 = mmioRead32(base, kDwc3Gusb3PipeCtl);
         int n = snprintf(text + off, sizeof(text) - off,
-                         "b%u cmd=%x sts=%x p1=%x p2=%x gctl=%x gu1=%x grx=%x phy2=%x pipe3=%x",
-                         desc.busNum, cmd, sts, p1, p2, gctl, guctl1, grx, phy2, pipe3);
+                         "b%u cmd=%x sts=%x p1=%x p2=%x gctl=%x gu=%x gu1=%x gfl=%x grx=%x phy2=%x pipe3=%x",
+                         desc.busNum, cmd, sts, p1, p2, gctl, guctl, guctl1, gfladj, grx, phy2, pipe3);
         if (n > 0 && static_cast<size_t>(n) < sizeof(text) - off) off += static_cast<size_t>(n);
         if (rtsOff >= 0x20u && rtsOff <= kXhciWindowBytes - 0x80u) {
             for (uint32_t ir = 0; ir < 2u; ++ir) {
