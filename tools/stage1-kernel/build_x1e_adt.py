@@ -189,7 +189,7 @@ def parse_mpidrs(text: str) -> list[int]:
 def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, include_ramdisk: bool = True, include_addon: bool = False,
               display_gamut: str = "", ecore_count: int = _DEFAULT_PROFILE["ecore_count"], identity: str = "Mac17,9", root_model: str = "",
               dram_base: int = _DEFAULT_PROFILE["dram_base"], dram_size: int = _DEFAULT_PROFILE["dram_size"],
-              mpidrs=_DEFAULT_PROFILE["mpidrs"]) -> bytes:
+              mpidrs=_DEFAULT_PROFILE["mpidrs"], no_notch: bool = False) -> bytes:
     ident = IDENTITIES[identity]
     if not (1 <= window_gib <= 30) or (window_gib * 1024) % 2 != 0:
         raise ValueError("DarwinBoot window must be 1..30 GiB")
@@ -457,7 +457,6 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
         gamut_val = display_gamut if display_gamut else ident["gamut"]
         product_props.extend([
             ("product-id", ident["product_id"]),
-            ("front-cam-offset-from-center", ident["front_cam_offset"]),
             ("compatible-app-variant", cstr("MacFamily20,1")),
             ("app-macho-architecture", cstr("arm64")),
             ("artwork-device-idiom", cstr("mac")),
@@ -471,12 +470,9 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
             ("mobiledevice-min-ver", cstr("1857")),
             ("udid-version", u32(2)),
             ("artwork-scale-factor", u32(2)),
-            ("artwork-device-subtype", u32(1986)),
             ("device-perf-memory-class", u32(16)),
             ("allow-32bit-apps", u32(1)),
             ("oled-display", u32(1)),
-            ("has-round-cornered-mac-display", u32(1)),
-            ("partially-occluded-display", u32(1)),
             ("supports-burnin-mitigation", u32(1)),
             ("display-mirroring", u32(1)),
             ("sandman-support", u32(1)),
@@ -488,6 +484,13 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
             ("atomic-firmware-update-support", u32(1)),
             ("ptp-large-files", u32(1)),
         ])
+        if not no_notch:
+            product_props.extend([
+                ("front-cam-offset-from-center", ident["front_cam_offset"]),
+                ("artwork-device-subtype", u32(1986)),
+                ("has-round-cornered-mac-display", u32(1)),
+                ("partially-occluded-display", u32(1)),
+            ])
     elif display_gamut:
         # CoreAnimation picks a 10-bit 2-plane 'b3a8' framebuffer for a wide-gamut display (MobileGestalt's ArtworkDisplayGamut,
         # Mac16,1's table entry is wide); "sRGB" asks for plain 8-bit 'BGRA' (4 B/px, one plane, cheaper to compose and copy).
@@ -552,6 +555,8 @@ def main():
                         help="High DRAM physical span in bytes (2 MiB aligned)")
     parser.add_argument("--mpidrs", type=parse_mpidrs, default=None,
                         help="Comma-separated hex MPIDR reg values for online CPUs")
+    parser.add_argument("--no-notch", action="store_true",
+                        help="Omit Dynamic Island / notch occlusion properties (partially-occluded-display, subtype 1986, round-cornered)")
     parser.add_argument(
         "--output",
         type=Path,
@@ -566,7 +571,7 @@ def main():
     lp_sip0 = args.lp_sip0 if args.lp_sip0 is not None else (0x2 if args.for_kc else 0x0)
     adt_bytes = build_adt(args.window_gib, for_kc=args.for_kc, lp_sip0=lp_sip0, include_ramdisk=not args.no_ramdisk, include_addon=args.addon,
                           display_gamut=args.display_gamut, ecore_count=ecore_count, identity=args.identity, root_model=args.root_model,
-                          dram_base=dram_base, dram_size=dram_size, mpidrs=mpidrs)
+                          dram_base=dram_base, dram_size=dram_size, mpidrs=mpidrs, no_notch=args.no_notch)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(adt_bytes)
     print(f"Built ADT: {args.output} ({len(adt_bytes)} bytes, soc={args.soc}, cpus={len(mpidrs)}, dram={dram_base:#x}+{dram_size:#x}, window={args.window_gib} GiB, for_kc={args.for_kc}, lp_sip0={lp_sip0:#x}, ecores={ecore_count}, identity={args.identity})")
