@@ -1,0 +1,1203 @@
+--- /dev/null	2026-12-30 02:11:30.630811270 +0800
++++ b/osfmk/arm64/x1e_rpmh_sleep.h
+@@ -0,0 +1,1045 @@
++/*
++ * Copyright (c) 2026 Snapdragon-X-Elite-Hackintosh Contributors. All rights reserved.
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * x1e_rpmh_sleep.h — Qualcomm X1E80100 (Hamoa / Yoga Slim 7x) APPS RSC DRV2
++ * Sleep/Wake TCS 编程引擎、cmd-db 解析器、VCD 分组规划器与 AOP/DDR 深睡统计读出。
++ *
++ * 设计为纯内联 C（不依赖 XNU 内核头文件），既直接编入 osfmk/arm64/x1e_s2idle.c，
++ * 又可在主机端使用 clang -fsanitize=address,undefined 做全量白盒单元测试。
++ *
++ * 实机设备树验证硬件参数 (/sys/firmware/devicetree/base, Lenovo Yoga Slim 7x):
++ *   - APPS RSC DRV2: 0x17520000, tcs-offset 0xD00, v3.x (672 B/TCS, 24 B/CMD)
++ *     qcom,tcs-config = <ACTIVE_TCS(2) 3>, <SLEEP_TCS(0) 2>, <WAKE_TCS(1) 2>, <CONTROL_TCS(3) 0>:
++ *     TCS 0..2 = ACTIVE (3), TCS 3..4 = SLEEP (2), TCS 5..6 = WAKE (2)
++ *   - AOP cmd-db:    0x81C60000, size 0x20000 (128 KiB), magic 0x0C0330DB
++ *   - AOP stats:     0x0C3F0000 (qcom,rpmh-stats), SoC records @ +0x48, DDR_STATS @ +0xB8
++ */
++#ifndef _ARM64_X1E_RPMH_SLEEP_H_
++#define _ARM64_X1E_RPMH_SLEEP_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* ---- X1E80100 硬件物理基址与常量 ---- */
++#define X1E_APPS_RSC_DRV2_PHYS      0x17520000ULL
++#define X1E_APPS_RSC_WINDOW         0x3000u   /* 覆盖 DRV2 配置与 TCS 0..7 (至 0x2200) */
++#define X1E_CMD_DB_PHYS             0x81C60000ULL
++#define X1E_CMD_DB_SIZE             0x20000u  /* 128 KiB */
++#define X1E_RPMH_STATS_PHYS         0x0C3F0000ULL
++#define X1E_RPMH_STATS_SIZE         0x1000u
++
++/* APPS RSC DRV2 v3 寄存器偏移 (相对 DRV2 基址) */
++#define X1E_RSC_ID                  0x000u
++#define X1E_RSC_SOLVER_CONFIG       0x004u
++#define X1E_RSC_SOLVER_HW           (1u << 24)
++#define X1E_RSC_PRNT_CHLD_CONFIG    0x00Cu
++#define X1E_RSC_DRV_ID              2u
++#define X1E_RSC_TCS_BASE            0xD00u
++#define X1E_RSC_IRQ_ENABLE          (X1E_RSC_TCS_BASE + 0x00u)
++#define X1E_RSC_IRQ_STATUS          (X1E_RSC_TCS_BASE + 0x04u)
++#define X1E_RSC_TCS_STRIDE          672u
++#define X1E_RSC_CMD_STRIDE          24u
++#define X1E_TCS_WAIT                0x20u
++#define X1E_TCS_CONTROL             0x24u
++#define X1E_TCS_STATUS              0x28u
++#define X1E_TCS_CMD_ENABLE          0x2Cu
++#define X1E_TCS_CMD_MSGID           0x34u
++#define X1E_TCS_CMD_ADDR            0x38u
++#define X1E_TCS_CMD_DATA            0x3Cu
++#define X1E_TCS_CMD_STATUS          0x40u
++
++#define X1E_TCS_ACTIVE              0u
++#define X1E_TCS_ACTIVE_N            3u
++#define X1E_TCS_SLEEP               3u
++#define X1E_TCS_WAKE                5u
++#define X1E_TCS_SET_N               2u
++#define X1E_TCS_TOTAL               7u
++#define X1E_TCS_MAX_CMDS            16u
++
++/* RPMh 命令 MSGID 编码 (Linux drivers/soc/qcom/rpmh-rsc.c) */
++#define X1E_RPMH_MSGID_SLEEP        0x00010008u /* 8B 写，不等待响应 */
++#define X1E_RPMH_MSGID_WAKE         0x00010108u /* 8B 写，强制等待 AOP 响应 (RESP_REQ=1) */
++#define X1E_RSC_SYNC_TRIES          100u
++
++/* BCM 命令字编码 (Linux drivers/interconnect/qcom/bcm-voter.c) */
++#define X1E_BCM_COMMIT_BIT          (1u << 30)
++#define X1E_BCM_VALID_BIT           (1u << 29)
++#define X1E_BCM_TCS_CMD(commit, valid, vx, vy) \
++	((((uint32_t)(commit) & 1u) << 30) | (((uint32_t)(valid) & 1u) << 29) | \
++	 (((uint32_t)(vx) & 0x3FFFu) << 14) | ((uint32_t)(vy) & 0x3FFFu))
++
++/* cmd-db 常量 */
++#define X1E_CMD_DB_MAGIC            0x0C0330DBu
++#define X1E_CMD_DB_MAX_SLV          8u
++#define X1E_CMD_DB_HDR_SIZE         144u
++#define X1E_CMD_DB_SLV_ARC          3u
++#define X1E_CMD_DB_SLV_VRM          4u
++#define X1E_CMD_DB_SLV_BCM          5u
++
++/* 分层灰度掩码 (debug.x1e_sleep_rpmh_mask / boot-arg x1e-sleep-rpmh-mask) */
++#define X1E_RPMH_MASK_PROBE         (1u << 0) /* 0x01: 仅初始化/观察/Dry-run，绝不写 TCS */
++#define X1E_RPMH_MASK_BCM           (1u << 1) /* 0x02: 对齐 Ubuntu 6.17 deep 实测安全 BCM (MC0/SH0/SH1 降最低票 vy=1, SN/CN/QUP 清 0) */
++#define X1E_RPMH_MASK_DDR_ZERO      (1u << 2) /* 0x04: opt-in 激进 DDR 归零 (MC0/SH0/SH1=0 且撤 ACV=0，仅限合盖黑屏实验) */
++#define X1E_RPMH_MASK_ADSP_ARC      (1u << 3) /* 0x08: opt-in 撤除 ADSP 代理 ARC (lcx.lvl / lmx.lvl) */
++#define X1E_RPMH_MASK_MMCX          (1u << 4) /* 0x10: 高风险 opt-in 撤除 mmcx.lvl (默认严禁开启防黑屏) */
++#define X1E_RPMH_MASK_FORCE_FOREIGN (1u << 5) /* 0x20: 允许覆盖 UEFI/外部残留的已武装 SLEEP/WAKE TCS */
++#define X1E_RPMH_MASK_MM_BCM        (1u << 6)  /* 0x40: 撤除显示域 MMNoC BCM (MM0/MM1，亮屏测试与合盖睡眠分离验证) */
++#define X1E_RPMH_MASK_XO_ARC        (1u << 7)  /* 0x80: 实测红线禁用 — 撤除 xo.lvl 触发硬重启回 Ubuntu */
++#define X1E_RPMH_MASK_CORE_ARC      (1u << 8)  /* 0x100: 撤除核心 ARC 轨 (cx/mx/ebi/ddr/gfx/gmxc/nsp*.lvl) */
++#define X1E_RPMH_MASK_ACV_ONLY      (1u << 9)  /* 0x200: opt-in 单独撤除 ACV (0x50068) 并醒后恢复，不联动 DDR_ZERO */
++#define X1E_RPMH_MASK_MXC_ARC       (1u << 10) /* 0x400: 撤除 mxc.lvl 并醒后恢复（已实测验收） */
++#define X1E_RPMH_MASK_LNOC_XO2      (1u << 11) /* 0x800: 实测红线禁用 — 撤除 lnoc.lvl / xo2.lvl 同样触发硬重启，sysctl 上限 0x7FF 已拦截 */
++#define X1E_RPMH_MASK_WRITE_ANY     (X1E_RPMH_MASK_BCM | X1E_RPMH_MASK_DDR_ZERO | X1E_RPMH_MASK_ADSP_ARC | X1E_RPMH_MASK_MMCX | X1E_RPMH_MASK_MM_BCM | X1E_RPMH_MASK_XO_ARC | X1E_RPMH_MASK_CORE_ARC | X1E_RPMH_MASK_ACV_ONLY | X1E_RPMH_MASK_MXC_ARC | X1E_RPMH_MASK_LNOC_XO2)
++#define X1E_RPMH_XO_WAKE_LEVEL      3u         /* Linux clk-rpmh.c bi_tcxo ("xo.lvl") 唤醒恢复值 */
++#define X1E_RPMH_MM_ARC_WAKE_LEVEL  6u         /* mmcx.lvl / mxc.lvl 无 boot 快照时的保底唤醒恢复档位 */
++
++/* 表容量 */
++#define X1E_RPMH_MAX_RES            160u
++#define X1E_RPMH_MAX_BOOT_WORDS     48u
++#define X1E_RPMH_MAX_PLAN_CMDS      (X1E_TCS_SET_N * X1E_TCS_MAX_CMDS) /* 32 */
++
++/* Flush 原因码 */
++#define X1E_RPMH_FLUSH_OK           0
++#define X1E_RPMH_FLUSH_OFF          1
++#define X1E_RPMH_FLUSH_DRYRUN       2
++#define X1E_RPMH_FLUSH_STALE        3
++#define X1E_RPMH_FLUSH_UNMAPPED     4
++#define X1E_RPMH_FLUSH_LAYOUT       5
++#define X1E_RPMH_FLUSH_SOLVER       6
++#define X1E_RPMH_FLUSH_BUSY         7
++#define X1E_RPMH_FLUSH_FOREIGN      8
++#define X1E_RPMH_FLUSH_FULL         9
++#define X1E_RPMH_FLUSH_WRITE        10
++#define X1E_RPMH_FLUSH_NO_VOTES     11
++
++/* 资源分类标记 */
++#define X1E_RES_CLS_OTHER           0u
++#define X1E_RES_CLS_BCM_KEEPALIVE   1u
++#define X1E_RES_CLS_BCM_HLOS        2u
++#define X1E_RES_CLS_ARC_CORE        3u
++#define X1E_RES_CLS_ARC_ADSP        4u
++#define X1E_RES_CLS_ARC_MMCX        5u
++#define X1E_RES_CLS_ARC_XO          6u
++#define X1E_RES_CLS_BCM_MM          7u
++#define X1E_RES_CLS_BCM_DDR         8u
++#define X1E_RES_CLS_BCM_ACV         9u
++#define X1E_RES_CLS_ARC_MXC         10u
++#define X1E_RES_CLS_ARC_LNOC_XO2    11u
++
++/* AOP SoC 与 DDR 统计常量 (Linux drivers/soc/qcom/qcom_stats.c) */
++#define X1E_AOP_SOC_OFF             0x48u
++#define X1E_AOP_SOC_RECORDS         3u
++#define X1E_AOP_SOC_STRIDE          32u
++#define X1E_AOP_DDR_OFF             0xB8u
++#define X1E_AOP_DDR_MAGIC           0xA1157A75u
++#define X1E_AOP_DDR_MAX_MODES       20u
++
++struct x1e_rsc_io {
++	void     *ctx;
++	uint32_t (*rd)(void *ctx, uint32_t offset);
++	void     (*wr)(void *ctx, uint32_t offset, uint32_t value);
++	void     (*pause)(void *ctx);
++};
++
++struct x1e_rsc_layout {
++	uint32_t id;
++	uint32_t solver;
++	uint32_t config;
++	uint32_t major;
++	uint32_t minor;
++	uint32_t ntcs;
++	uint32_t ncmd;
++};
++
++struct x1e_rpmh_res {
++	char     name[9];
++	uint32_t addr;
++	uint8_t  slv_id;
++	uint8_t  vcd;
++	uint8_t  cls;
++	uint8_t  has_boot_wake;
++	uint32_t boot_wake_val;
++};
++
++struct x1e_rpmh_boot_word {
++	uint8_t  tcs;
++	uint8_t  cmd;
++	uint32_t addr;
++	uint32_t data;
++};
++
++struct x1e_rpmh_db {
++	bool                     parsed;
++	uint32_t                 res_count;
++	uint32_t                 bcm_count;
++	uint32_t                 arc_count;
++	uint32_t                 vrm_count;
++	struct x1e_rpmh_res      res[X1E_RPMH_MAX_RES];
++	uint32_t                 boot_word_count;
++	struct x1e_rpmh_boot_word boot_words[X1E_RPMH_MAX_BOOT_WORDS];
++};
++
++struct x1e_rpmh_cmd {
++	uint32_t addr;
++	uint32_t data;
++	uint8_t  resp_req;
++	uint8_t  vcd;
++	uint8_t  is_bcm;
++	uint8_t  pad;
++};
++
++struct x1e_rpmh_tcs_batch {
++	struct x1e_rpmh_cmd cmds[X1E_TCS_MAX_CMDS];
++	uint32_t            count;
++};
++
++struct x1e_rpmh_plan {
++	struct x1e_rpmh_tcs_batch sleep[X1E_TCS_SET_N];
++	struct x1e_rpmh_tcs_batch wake[X1E_TCS_SET_N];
++	uint32_t                  total_sleep;
++	uint32_t                  total_wake;
++	bool                      overflow;
++};
++
++struct x1e_rpmh_flush_result {
++	int                   reason;
++	uint32_t              mask_used;
++	struct x1e_rsc_layout layout;
++	uint32_t              busy_mask;
++	uint32_t              amc_mask;
++	uint32_t              foreign_mask;
++	uint32_t              sleep_cmds;
++	uint32_t              wake_cmds;
++	uint32_t              writes;
++	bool                  wrote;
++	bool                  disarmed_ok;
++	uint32_t              bad_reg;
++	uint32_t              bad_seen;
++	uint32_t              bad_want;
++};
++
++struct x1e_aop_soc_rec {
++	char     name[5];
++	uint32_t raw_type;
++	uint32_t count;
++	uint64_t last_entered;
++	uint64_t last_exited;
++	uint64_t accumulated;
++};
++
++struct x1e_aop_ddr_rec {
++	uint32_t name;
++	uint32_t count;
++	uint64_t duration;
++};
++
++struct x1e_aop_stats_snap {
++	bool                   mapped;
++	struct x1e_aop_soc_rec soc[X1E_AOP_SOC_RECORDS];
++	bool                   ddr_valid;
++	uint32_t               ddr_magic;
++	uint32_t               ddr_count;
++	struct x1e_aop_ddr_rec ddr[X1E_AOP_DDR_MAX_MODES];
++};
++
++/* ---- 寄存器索引与名称工具 ---- */
++
++static inline uint32_t
++x1e_tcs_reg(uint32_t tcs, uint32_t reg)
++{
++	return X1E_RSC_TCS_BASE + X1E_RSC_TCS_STRIDE * tcs + reg;
++}
++
++static inline uint32_t
++x1e_tcs_cmd_reg(uint32_t tcs, uint32_t reg, uint32_t cmd)
++{
++	return x1e_tcs_reg(tcs, reg) + X1E_RSC_CMD_STRIDE * cmd;
++}
++
++static inline const char *
++x1e_rpmh_flush_reason_name(int reason)
++{
++	switch (reason) {
++	case X1E_RPMH_FLUSH_OK:       return "flushed";
++	case X1E_RPMH_FLUSH_OFF:      return "off";
++	case X1E_RPMH_FLUSH_DRYRUN:   return "dry-run";
++	case X1E_RPMH_FLUSH_STALE:    return "stale-disarm";
++	case X1E_RPMH_FLUSH_UNMAPPED: return "unmapped";
++	case X1E_RPMH_FLUSH_LAYOUT:   return "layout";
++	case X1E_RPMH_FLUSH_SOLVER:   return "hw-solver";
++	case X1E_RPMH_FLUSH_BUSY:     return "active-busy";
++	case X1E_RPMH_FLUSH_FOREIGN:  return "foreign-armed";
++	case X1E_RPMH_FLUSH_FULL:     return "tcs-full";
++	case X1E_RPMH_FLUSH_WRITE:    return "write-verify-fail";
++	case X1E_RPMH_FLUSH_NO_VOTES: return "no-votes";
++	default:                      return "unknown";
++	}
++}
++
++static inline void
++x1e_rsc_read_layout(const struct x1e_rsc_io *io, struct x1e_rsc_layout *l)
++{
++	memset(l, 0, sizeof(*l));
++	if (io == NULL || io->rd == NULL) {
++		return;
++	}
++	l->id = io->rd(io->ctx, X1E_RSC_ID);
++	l->solver = io->rd(io->ctx, X1E_RSC_SOLVER_CONFIG);
++	l->config = io->rd(io->ctx, X1E_RSC_PRNT_CHLD_CONFIG);
++	l->major = (l->id >> 16) & 0xFFu;
++	l->minor = (l->id >> 8) & 0xFFu;
++	l->ntcs = (l->config >> (6u * X1E_RSC_DRV_ID)) & 0x3Fu;
++	l->ncmd = (l->config >> 27) & 0x1Fu;
++}
++
++static inline bool
++x1e_rsc_layout_ok(const struct x1e_rsc_layout *l)
++{
++	return l != NULL && l->major == 3u && l->ntcs >= X1E_TCS_TOTAL &&
++	       l->ntcs <= 16u && l->ncmd >= 1u && l->ncmd <= X1E_TCS_MAX_CMDS;
++}
++
++static inline bool
++x1e_tcs_active_busy(const struct x1e_rsc_io *io, uint32_t tcs)
++{
++	/* STATUS bit0 == 1 表示 IDLE；CONTROL/CMD_ENABLE 为 0 表示无进行中传输 */
++	return (io->rd(io->ctx, x1e_tcs_reg(tcs, X1E_TCS_STATUS)) & 1u) == 0u ||
++	       io->rd(io->ctx, x1e_tcs_reg(tcs, X1E_TCS_CONTROL)) != 0u ||
++	       io->rd(io->ctx, x1e_tcs_reg(tcs, X1E_TCS_CMD_ENABLE)) != 0u;
++}
++
++/* ---- 32-bit 安全对齐 cmd-db 读取与资源分类 ---- */
++
++static inline uint32_t
++x1e_cmddb_rd32(const volatile uint32_t *words, size_t total_bytes, size_t off)
++{
++	if (words == NULL || off + 4u > total_bytes) {
++		return 0u;
++	}
++	return words[off >> 2];
++}
++
++static inline uint16_t
++x1e_cmddb_rd16(const volatile uint32_t *words, size_t total_bytes, size_t off)
++{
++	uint32_t w = x1e_cmddb_rd32(words, total_bytes, off & ~(size_t)3u);
++	return (uint16_t)((w >> ((off & 3u) * 8u)) & 0xFFFFu);
++}
++
++static inline uint8_t
++x1e_cmddb_rd8(const volatile uint32_t *words, size_t total_bytes, size_t off)
++{
++	uint32_t w = x1e_cmddb_rd32(words, total_bytes, off & ~(size_t)3u);
++	return (uint8_t)((w >> ((off & 3u) * 8u)) & 0xFFu);
++}
++
++static inline bool
++x1e_rpmh_streq(const char *a, const char *b)
++{
++	for (size_t i = 0; i < 9u; i++) {
++		if (a[i] != b[i]) {
++			return false;
++		}
++		if (a[i] == '\0') {
++			return true;
++		}
++	}
++	return true;
++}
++
++static inline uint8_t
++x1e_rpmh_classify_res(uint8_t slv_id, const char *name)
++{
++	if (slv_id == X1E_CMD_DB_SLV_BCM) {
++		/*
++		 * 100% 对齐 Ubuntu 6.17 实测 deep 睡眠 ftrace 标准答案：
++		 *   - DDR/LLCC 域 (MC0/SH0/SH1): SLEEP 降到最低频保底票 (valid=1,vx=0,vy=1 -> 0x20000001/0x60000001)，
++		 *     严禁在常规模式下清 0（仅 opt-in MASK_DDR_ZERO 0x04 实验允许清 0）；
++		 *   - ACV (0x50068): 常规 deep 绝不撤票（仅 opt-in MASK_DDR_ZERO 0x04 实验撤票）；
++		 *   - NoC/QUP Keepalive (SN0/CN0/QUP0/QUP1/QUP2): SLEEP 清 0 (0/0x40000000)，WAKE 恢复原票或保底 (vx=1,vy=1)；
++		 *   - 显示域 (MM0/MM1): 由 MASK_MM_BCM (0x40) 独立控制；
++		 *   - SN4: 仅当 UEFI 投过 boot 活跃票时由 MASK_BCM 一并清 0 并恢复。
++		 *   - 绝不触碰 UEFI/macOS 未投票的远端域 (LP0/CO0/PC0/ALC 等)。
++		 */
++		if (x1e_rpmh_streq(name, "MC0") || x1e_rpmh_streq(name, "SH0") ||
++		    x1e_rpmh_streq(name, "SH1")) {
++			return X1E_RES_CLS_BCM_DDR;
++		}
++		if (x1e_rpmh_streq(name, "ACV")) {
++			return X1E_RES_CLS_BCM_ACV;
++		}
++		if (x1e_rpmh_streq(name, "SN0") || x1e_rpmh_streq(name, "CN0") ||
++		    x1e_rpmh_streq(name, "QUP0") || x1e_rpmh_streq(name, "QUP1") ||
++		    x1e_rpmh_streq(name, "QUP2")) {
++			return X1E_RES_CLS_BCM_KEEPALIVE;
++		}
++		if (x1e_rpmh_streq(name, "MM0") || x1e_rpmh_streq(name, "MM1")) {
++			return X1E_RES_CLS_BCM_MM;
++		}
++		if (x1e_rpmh_streq(name, "SN4")) {
++			return X1E_RES_CLS_BCM_HLOS;
++		}
++		return X1E_RES_CLS_OTHER;
++	}
++	if (slv_id == X1E_CMD_DB_SLV_ARC) {
++		/* mmcx.lvl 独立拆分，默认严禁撤票防 DPU/eDP 醒后黑屏 */
++		if (x1e_rpmh_streq(name, "mmcx.lvl")) {
++			return X1E_RES_CLS_ARC_MMCX;
++		}
++		/* mxc.lvl 独立拆分，由 MASK_MXC_ARC (0x400) 单独灰度并醒后恢复 */
++		if (x1e_rpmh_streq(name, "mxc.lvl")) {
++			return X1E_RES_CLS_ARC_MXC;
++		}
++		/* ADSP 代理供电轨独立拆分，由 MASK_ADSP_ARC (0x08) 单独灰度 */
++		if (x1e_rpmh_streq(name, "lcx.lvl") || x1e_rpmh_streq(name, "lmx.lvl")) {
++			return X1E_RES_CLS_ARC_ADSP;
++		}
++		/* XO / LNoC ARC 分离：xo.lvl (0x80) 与 lnoc.lvl / xo2.lvl (0x800) 均已实测为重启红线，默认严禁开启 */
++		if (x1e_rpmh_streq(name, "xo.lvl")) {
++			return X1E_RES_CLS_ARC_XO;
++		}
++		if (x1e_rpmh_streq(name, "xo2.lvl") || x1e_rpmh_streq(name, "lnoc.lvl")) {
++			return X1E_RES_CLS_ARC_LNOC_XO2;
++		}
++		/* X1E80100 核心逻辑与内存 ARC 轨 (Linux drivers/pmdomain/qcom/rpmhpd.c) */
++		static const char *const core_arcs[] = {
++			"cx.lvl", "mx.lvl", "ebi.lvl", "ddr.lvl",
++			"gfx.lvl", "gmxc.lvl", "nsp.lvl", "nsp0.lvl", "nsp1.lvl", "nsp2.lvl",
++		};
++		for (size_t i = 0; i < sizeof(core_arcs) / sizeof(core_arcs[0]); i++) {
++			if (x1e_rpmh_streq(name, core_arcs[i])) {
++				return X1E_RES_CLS_ARC_CORE;
++			}
++		}
++		return X1E_RES_CLS_OTHER;
++	}
++	return X1E_RES_CLS_OTHER;
++}
++
++static inline struct x1e_rpmh_res *
++x1e_rpmh_db_find_addr(struct x1e_rpmh_db *db, uint32_t addr)
++{
++	if (db == NULL || addr == 0u) {
++		return NULL;
++	}
++	for (uint32_t i = 0; i < db->res_count; i++) {
++		if (db->res[i].addr == addr) {
++			return &db->res[i];
++		}
++	}
++	return NULL;
++}
++
++static inline const struct x1e_rpmh_res *
++x1e_rpmh_db_find_addr_const(const struct x1e_rpmh_db *db, uint32_t addr)
++{
++	if (db == NULL || addr == 0u) {
++		return NULL;
++	}
++	for (uint32_t i = 0; i < db->res_count; i++) {
++		if (db->res[i].addr == addr) {
++			return &db->res[i];
++		}
++	}
++	return NULL;
++}
++
++/* 解析 cmd-db 128 KiB 表（纯 32-bit volatile 读取，兼容 Device/WC 映射） */
++static inline bool
++x1e_rpmh_parse_cmddb(struct x1e_rpmh_db *db, const volatile uint32_t *words, size_t bytes)
++{
++	memset(db, 0, sizeof(*db));
++	if (words == NULL || bytes < X1E_CMD_DB_HDR_SIZE) {
++		return false;
++	}
++	if (x1e_cmddb_rd32(words, bytes, 4u) != X1E_CMD_DB_MAGIC) {
++		return false;
++	}
++	for (uint32_t s = 0; s < X1E_CMD_DB_MAX_SLV; s++) {
++		const size_t slv_off = 8u + (size_t)s * 16u;
++		const uint16_t slv_id = x1e_cmddb_rd16(words, bytes, slv_off + 0u);
++		if (slv_id == 0u) {
++			continue;
++		}
++		const size_t hdr_off = X1E_CMD_DB_HDR_SIZE + (size_t)x1e_cmddb_rd16(words, bytes, slv_off + 2u);
++		const size_t dat_off = X1E_CMD_DB_HDR_SIZE + (size_t)x1e_cmddb_rd16(words, bytes, slv_off + 4u);
++		const size_t cnt     = (size_t)x1e_cmddb_rd16(words, bytes, slv_off + 6u);
++		if (hdr_off > bytes || cnt * 24u > bytes - hdr_off) {
++			continue;
++		}
++		for (size_t e = 0; e < cnt; e++) {
++			const size_t e_off = hdr_off + e * 24u;
++			const uint32_t addr = x1e_cmddb_rd32(words, bytes, e_off + 16u);
++			if (addr == 0u) {
++				continue;
++			}
++			char name[9];
++			for (size_t k = 0; k < 8u; k++) {
++				name[k] = (char)x1e_cmddb_rd8(words, bytes, e_off + k);
++			}
++			name[8] = '\0';
++
++			if (slv_id == X1E_CMD_DB_SLV_BCM) {
++				db->bcm_count++;
++			} else if (slv_id == X1E_CMD_DB_SLV_ARC) {
++				db->arc_count++;
++			} else if (slv_id == X1E_CMD_DB_SLV_VRM) {
++				db->vrm_count++;
++			}
++
++			if (db->res_count >= X1E_RPMH_MAX_RES) {
++				continue;
++			}
++			/* 优先记录 BCM 与 ARC 资源（VRM 数量多，仅在还有富余空间时记录以便解码 dump） */
++			if (slv_id == X1E_CMD_DB_SLV_VRM && db->res_count >= X1E_RPMH_MAX_RES - 16u) {
++				continue;
++			}
++			if (x1e_rpmh_db_find_addr(db, addr) != NULL) {
++				continue;
++			}
++
++			struct x1e_rpmh_res *r = &db->res[db->res_count++];
++			memcpy(r->name, name, sizeof(r->name));
++			r->addr = addr;
++			r->slv_id = (uint8_t)slv_id;
++			r->vcd = 0u;
++			if (slv_id == X1E_CMD_DB_SLV_BCM) {
++				const uint16_t aux_len = x1e_cmddb_rd16(words, bytes, e_off + 20u);
++				const uint16_t aux_off = x1e_cmddb_rd16(words, bytes, e_off + 22u);
++				if (aux_len >= 7u && dat_off + (size_t)aux_off + 7u <= bytes) {
++					/* struct bcm_db { le32 unit; le16 width; u8 vcd; u8 reserved; } */
++					r->vcd = x1e_cmddb_rd8(words, bytes, dat_off + (size_t)aux_off + 6u);
++				}
++			}
++			r->cls = x1e_rpmh_classify_res((uint8_t)slv_id, r->name);
++		}
++	}
++	db->parsed = true;
++	return true;
++}
++
++/*
++ * 扫描 DRV2 ACTIVE TCS 0..2 中由 UEFI 引导链残留的最近一次命令字（只读）。
++ * AMC 传输完成后虽清零 CMD_ENABLE，但 ADDR/DATA 仍留存且 RPMh 保持该 DRV 最后一票。
++ */
++static inline void
++x1e_rpmh_scan_boot_active_tcs(struct x1e_rpmh_db *db, const struct x1e_rsc_io *io)
++{
++	if (db == NULL || io == NULL || io->rd == NULL) {
++		return;
++	}
++	struct x1e_rsc_layout l;
++	x1e_rsc_read_layout(io, &l);
++	if (!x1e_rsc_layout_ok(&l)) {
++		return;
++	}
++	db->boot_word_count = 0u;
++	for (uint32_t t = X1E_TCS_ACTIVE; t < X1E_TCS_ACTIVE + X1E_TCS_ACTIVE_N; t++) {
++		for (uint32_t c = 0; c < l.ncmd && c < X1E_TCS_MAX_CMDS; c++) {
++			const uint32_t addr = io->rd(io->ctx, x1e_tcs_cmd_reg(t, X1E_TCS_CMD_ADDR, c));
++			const uint32_t data = io->rd(io->ctx, x1e_tcs_cmd_reg(t, X1E_TCS_CMD_DATA, c));
++			if (addr == 0u) {
++				continue;
++			}
++			if (db->boot_word_count < X1E_RPMH_MAX_BOOT_WORDS) {
++				struct x1e_rpmh_boot_word *bw = &db->boot_words[db->boot_word_count++];
++				bw->tcs = (uint8_t)t;
++				bw->cmd = (uint8_t)c;
++				bw->addr = addr;
++				bw->data = data;
++			}
++			struct x1e_rpmh_res *r = x1e_rpmh_db_find_addr(db, addr);
++			if (r != NULL && r->slv_id == X1E_CMD_DB_SLV_BCM) {
++				/* 记录开机活跃 BCM 票值（去除 COMMIT_BIT，规划时按 VCD 重算） */
++				const uint32_t clean = data & ~X1E_BCM_COMMIT_BIT;
++				if (clean != 0u) {
++					r->has_boot_wake = 1u;
++					r->boot_wake_val = clean;
++				}
++			}
++		}
++	}
++}
++
++/* ---- SLEEP / WAKE TCS 规划器（同 VCD 归组、不撕裂 VCD 跨 TCS、尾项置 COMMIT_BIT） ---- */
++
++static inline bool
++x1e_rpmh_batch_append_group(struct x1e_rpmh_tcs_batch batches[X1E_TCS_SET_N],
++    uint32_t ncpt, const struct x1e_rpmh_cmd *grp, uint32_t grp_n)
++{
++	if (grp_n == 0u) {
++		return true;
++	}
++	if (grp_n > ncpt) {
++		return false;
++	}
++	for (uint32_t b = 0; b < X1E_TCS_SET_N; b++) {
++		if (batches[b].count + grp_n <= ncpt) {
++			for (uint32_t i = 0; i < grp_n; i++) {
++				batches[b].cmds[batches[b].count++] = grp[i];
++			}
++			return true;
++		}
++	}
++	return false;
++}
++
++static inline bool
++x1e_rpmh_build_plan(const struct x1e_rpmh_db *db, uint32_t mask, uint32_t ncpt,
++    struct x1e_rpmh_plan *plan)
++{
++	memset(plan, 0, sizeof(*plan));
++	if (db == NULL || !db->parsed || (mask & X1E_RPMH_MASK_WRITE_ANY) == 0u) {
++		return true;
++	}
++	if (ncpt == 0u || ncpt > X1E_TCS_MAX_CMDS) {
++		ncpt = X1E_TCS_MAX_CMDS;
++	}
++
++	/* 1. 收集选中的 BCM 条目并按 VCD 升序分组写入（防止同一 VCD 被截断跨 TCS） */
++	if ((mask & (X1E_RPMH_MASK_BCM | X1E_RPMH_MASK_MM_BCM | X1E_RPMH_MASK_DDR_ZERO | X1E_RPMH_MASK_ACV_ONLY)) != 0u) {
++		const bool want_core_bcm = (mask & X1E_RPMH_MASK_BCM) != 0u;
++		const bool want_mm_bcm = (mask & X1E_RPMH_MASK_MM_BCM) != 0u;
++		const bool want_ddr_zero = (mask & X1E_RPMH_MASK_DDR_ZERO) != 0u;
++		const bool want_acv = ((mask & (X1E_RPMH_MASK_DDR_ZERO | X1E_RPMH_MASK_ACV_ONLY)) != 0u);
++		uint8_t seen_vcd[32];
++		uint32_t seen_n = 0u;
++		for (uint32_t i = 0; i < db->res_count; i++) {
++			const struct x1e_rpmh_res *r = &db->res[i];
++			if (r->slv_id != X1E_CMD_DB_SLV_BCM) {
++				continue;
++			}
++			bool want = false;
++			if (r->cls == X1E_RES_CLS_BCM_MM) {
++				want = want_mm_bcm;
++			} else if (r->cls == X1E_RES_CLS_BCM_ACV) {
++				want = want_acv;
++			} else if (r->cls == X1E_RES_CLS_BCM_DDR) {
++				want = want_core_bcm || want_ddr_zero;
++			} else if (r->cls == X1E_RES_CLS_BCM_KEEPALIVE) {
++				want = want_core_bcm;
++			} else if (r->cls == X1E_RES_CLS_BCM_HLOS) {
++				want = want_core_bcm && (r->has_boot_wake != 0u);
++			}
++			if (!want) {
++				continue;
++			}
++			bool dup = false;
++			for (uint32_t k = 0; k < seen_n; k++) {
++				if (seen_vcd[k] == r->vcd) {
++					dup = true;
++					break;
++				}
++			}
++			if (!dup && seen_n < 32u) {
++				seen_vcd[seen_n++] = r->vcd;
++			}
++		}
++		/* 简单升序排序 VCD 编号，确保确定性输出 */
++		for (uint32_t a = 0; a < seen_n; a++) {
++			for (uint32_t b = a + 1u; b < seen_n; b++) {
++				if (seen_vcd[b] < seen_vcd[a]) {
++					uint8_t t = seen_vcd[a];
++					seen_vcd[a] = seen_vcd[b];
++					seen_vcd[b] = t;
++				}
++			}
++		}
++
++		for (uint32_t vi = 0; vi < seen_n; vi++) {
++			const uint8_t vcd = seen_vcd[vi];
++			struct x1e_rpmh_cmd s_grp[X1E_TCS_MAX_CMDS];
++			struct x1e_rpmh_cmd w_grp[X1E_TCS_MAX_CMDS];
++			uint32_t sn = 0u, wn = 0u;
++
++			for (uint32_t i = 0; i < db->res_count; i++) {
++				const struct x1e_rpmh_res *r = &db->res[i];
++				if (r->slv_id != X1E_CMD_DB_SLV_BCM || r->vcd != vcd) {
++					continue;
++				}
++				const bool is_mm = (r->cls == X1E_RES_CLS_BCM_MM);
++				const bool is_acv = (r->cls == X1E_RES_CLS_BCM_ACV);
++				const bool is_ddr = (r->cls == X1E_RES_CLS_BCM_DDR);
++				const bool is_keep = (r->cls == X1E_RES_CLS_BCM_KEEPALIVE);
++				const bool is_hlos = (r->cls == X1E_RES_CLS_BCM_HLOS);
++				bool want = false;
++				if (is_mm) {
++					want = want_mm_bcm;
++				} else if (is_acv) {
++					want = want_acv;
++				} else if (is_ddr) {
++					want = want_core_bcm || want_ddr_zero;
++				} else if (is_keep) {
++					want = want_core_bcm;
++				} else if (is_hlos) {
++					want = want_core_bcm && (r->has_boot_wake != 0u);
++				}
++				if (!want) {
++					continue;
++				}
++				/*
++				 * Ubuntu 6.17 deep 实测真值：
++				 * MC0/SH0/SH1 在常规模式下 SLEEP 降到最低频保底票 (valid=1, vx=0, vy=1 -> 0x20000001)；
++				 * 仅当 opt-in 开启 MASK_DDR_ZERO (0x04) 时才清 0。
++				 */
++				const uint32_t sval = (is_ddr && !want_ddr_zero) ?
++				    X1E_BCM_TCS_CMD(0u, 1u, 0u, 1u) :
++				    X1E_BCM_TCS_CMD(0u, 0u, 0u, 0u);
++				if (sn < X1E_TCS_MAX_CMDS) {
++					s_grp[sn++] = (struct x1e_rpmh_cmd){
++						.addr = r->addr,
++						.data = sval,
++						.resp_req = 0u,
++						.vcd = vcd,
++						.is_bcm = 1u,
++					};
++				} else {
++					plan->overflow = true;
++					return false;
++				}
++				/*
++				 * WAKE 集合：全部被编程的 BCM 均恢复 UEFI 活跃原票（或保底票 vx=1, vy=1）；
++				 * 同 VCD 非尾项 (commit=0) resp_req=0，同 VCD 尾项 (commit=1) 稍后置 resp_req=1。
++				 */
++				if (is_ddr || is_acv || is_keep || r->has_boot_wake != 0u) {
++					uint32_t wval = (r->has_boot_wake != 0u) ? r->boot_wake_val :
++					    X1E_BCM_TCS_CMD(0u, 1u, 1u, 1u);
++					if (wn < X1E_TCS_MAX_CMDS) {
++						w_grp[wn++] = (struct x1e_rpmh_cmd){
++							.addr = r->addr,
++							.data = wval & ~X1E_BCM_COMMIT_BIT,
++							.resp_req = 0u,
++							.vcd = vcd,
++							.is_bcm = 1u,
++						};
++					} else {
++						plan->overflow = true;
++						return false;
++					}
++				}
++			}
++			/* 同 VCD 最后一条置 COMMIT_BIT */
++			if (sn > 0u) {
++				s_grp[sn - 1u].data |= X1E_BCM_COMMIT_BIT;
++				if (!x1e_rpmh_batch_append_group(plan->sleep, ncpt, s_grp, sn)) {
++					plan->overflow = true;
++					return false;
++				}
++				plan->total_sleep += sn;
++			}
++			if (wn > 0u) {
++				w_grp[wn - 1u].data |= X1E_BCM_COMMIT_BIT;
++				/*
++				 * 100% 对齐 Linux bcm-voter.c + dt-bindings/interconnect/qcom,icc.h:
++				 *   QCOM_ICC_TAG_ACTIVE_ONLY = BIT(AMC) | BIT(WAKE)
++				 *   wait = commit && (voter->tcs_wait & BIT(bucket))
++				 * 同 VCD 非尾项 (commit=0) 必须 resp_req=0 防硬件死锁；
++				 * 同 VCD 尾项 (commit=1) 必须 resp_req=1 确保唤醒先等 DDR/NoC 拉起再释放 CPU！
++				 */
++				w_grp[wn - 1u].resp_req = 1u;
++				if (!x1e_rpmh_batch_append_group(plan->wake, ncpt, w_grp, wn)) {
++					plan->overflow = true;
++					return false;
++				}
++				plan->total_wake += wn;
++			}
++		}
++	}
++
++	/* 2. 收集选中的 ARC 供电轨（核心 / ADSP / MMCX / MXC / XO 分位严格门控，SLEEP=0 撤票） */
++	for (uint32_t i = 0; i < db->res_count; i++) {
++		const struct x1e_rpmh_res *r = &db->res[i];
++		if (r->slv_id != X1E_CMD_DB_SLV_ARC) {
++			continue;
++		}
++		bool want = false;
++		bool need_wake = false;
++		uint32_t wake_val = 0u;
++		if (r->cls == X1E_RES_CLS_ARC_ADSP && (mask & X1E_RPMH_MASK_ADSP_ARC) != 0u) {
++			want = true;
++		} else if (r->cls == X1E_RES_CLS_ARC_MMCX && (mask & X1E_RPMH_MASK_MMCX) != 0u) {
++			want = true;
++			need_wake = true;
++			wake_val = (r->has_boot_wake != 0u && r->boot_wake_val != 0u) ? r->boot_wake_val : X1E_RPMH_MM_ARC_WAKE_LEVEL;
++		} else if (r->cls == X1E_RES_CLS_ARC_MXC && (mask & X1E_RPMH_MASK_MXC_ARC) != 0u) {
++			want = true;
++			need_wake = true;
++			wake_val = (r->has_boot_wake != 0u && r->boot_wake_val != 0u) ? r->boot_wake_val : X1E_RPMH_MM_ARC_WAKE_LEVEL;
++		} else if (r->cls == X1E_RES_CLS_ARC_XO && (mask & X1E_RPMH_MASK_XO_ARC) != 0u) {
++			want = true;
++			if (x1e_rpmh_streq(r->name, "xo.lvl")) {
++				need_wake = true;
++				wake_val = X1E_RPMH_XO_WAKE_LEVEL;
++			}
++		} else if (r->cls == X1E_RES_CLS_ARC_LNOC_XO2 &&
++		    (mask & (X1E_RPMH_MASK_LNOC_XO2 | X1E_RPMH_MASK_XO_ARC)) != 0u) {
++			want = true;
++			if (r->has_boot_wake != 0u && r->boot_wake_val != 0u) {
++				need_wake = true;
++				wake_val = r->boot_wake_val;
++			}
++		} else if (r->cls == X1E_RES_CLS_ARC_CORE && (mask & X1E_RPMH_MASK_CORE_ARC) != 0u) {
++			want = true;
++			if (r->has_boot_wake != 0u && r->boot_wake_val != 0u) {
++				need_wake = true;
++				wake_val = r->boot_wake_val;
++			}
++		}
++		if (!want) {
++			continue;
++		}
++		struct x1e_rpmh_cmd scmd = {
++			.addr = r->addr,
++			.data = 0u,
++			.resp_req = 0u,
++			.vcd = 0u,
++			.is_bcm = 0u,
++		};
++		if (!x1e_rpmh_batch_append_group(plan->sleep, ncpt, &scmd, 1u)) {
++			plan->overflow = true;
++			return false;
++		}
++		plan->total_sleep++;
++		/* 需恢复的 ARC 轨（xo.lvl / mmcx.lvl / mxc.lvl / boot 活跃核心轨）在 WAKE TCS 显式拉起 */
++		if (need_wake) {
++			struct x1e_rpmh_cmd wcmd = {
++				.addr = r->addr,
++				.data = wake_val,
++				.resp_req = 1u,
++				.vcd = 0u,
++				.is_bcm = 0u,
++			};
++			if (!x1e_rpmh_batch_append_group(plan->wake, ncpt, &wcmd, 1u)) {
++				plan->overflow = true;
++				return false;
++			}
++			plan->total_wake++;
++		}
++	}
++
++	return true;
++}
++
++/* ---- 同步回读写入、闸门检查、武装（先 WAKE 后 SLEEP）与醒后撤防 ---- */
++
++static inline bool
++x1e_rsc_wr_sync(const struct x1e_rsc_io *io, uint32_t reg, uint32_t val,
++    struct x1e_rpmh_flush_result *res)
++{
++	uint32_t seen = 0u;
++	io->wr(io->ctx, reg, val);
++	res->writes++;
++	for (uint32_t i = 0; i < X1E_RSC_SYNC_TRIES; i++) {
++		seen = io->rd(io->ctx, reg);
++		if (seen == val) {
++			return true;
++		}
++		if (io->pause != NULL) {
++			io->pause(io->ctx);
++		}
++	}
++	if (res->bad_reg == 0u) {
++		res->bad_reg = reg;
++		res->bad_seen = seen;
++		res->bad_want = val;
++	}
++	return false;
++}
++
++/* 醒后或异常时撤防：先清 SLEEP TCS 3..4 再清 WAKE TCS 5..6（对齐 Linux rpmh-rsc.c tcs_invalidate，仅清 CMD_ENABLE） */
++static inline bool
++x1e_rpmh_disarm_sets(const struct x1e_rsc_io *io, struct x1e_rpmh_flush_result *res)
++{
++	if (io == NULL || io->rd == NULL || io->wr == NULL) {
++		return false;
++	}
++	bool ok = true;
++	for (uint32_t b = 0; b < X1E_TCS_SET_N; b++) {
++		const uint32_t t = X1E_TCS_SLEEP + b;
++		ok = x1e_rsc_wr_sync(io, x1e_tcs_reg(t, X1E_TCS_CMD_ENABLE), 0u, res) && ok;
++	}
++	for (uint32_t b = 0; b < X1E_TCS_SET_N; b++) {
++		const uint32_t t = X1E_TCS_WAKE + b;
++		ok = x1e_rsc_wr_sync(io, x1e_tcs_reg(t, X1E_TCS_CMD_ENABLE), 0u, res) && ok;
++	}
++	res->disarmed_ok = ok;
++	return ok;
++}
++
++static inline int
++x1e_rpmh_flush_irqs_off(const struct x1e_rsc_io *io, const struct x1e_rpmh_db *db,
++    uint32_t mask, bool stale, struct x1e_rpmh_plan *out_plan, struct x1e_rpmh_flush_result *res)
++{
++	memset(res, 0, sizeof(*res));
++	res->mask_used = mask;
++	if (out_plan != NULL) {
++		memset(out_plan, 0, sizeof(*out_plan));
++	}
++	if (mask == 0u) {
++		return res->reason = X1E_RPMH_FLUSH_OFF;
++	}
++	if (stale) {
++		return res->reason = X1E_RPMH_FLUSH_STALE;
++	}
++	if (io == NULL || io->rd == NULL || io->wr == NULL) {
++		return res->reason = X1E_RPMH_FLUSH_UNMAPPED;
++	}
++	x1e_rsc_read_layout(io, &res->layout);
++	if (!x1e_rsc_layout_ok(&res->layout)) {
++		return res->reason = X1E_RPMH_FLUSH_LAYOUT;
++	}
++	if ((res->layout.solver & X1E_RSC_SOLVER_HW) != 0u) {
++		return res->reason = X1E_RPMH_FLUSH_SOLVER;
++	}
++	for (uint32_t t = X1E_TCS_ACTIVE + X1E_TCS_ACTIVE_N; t < X1E_TCS_TOTAL; t++) {
++		if (io->rd(io->ctx, x1e_tcs_reg(t, X1E_TCS_CONTROL)) != 0u) {
++			res->amc_mask |= (1u << t);
++		}
++		if (io->rd(io->ctx, x1e_tcs_reg(t, X1E_TCS_CMD_ENABLE)) != 0u) {
++			res->foreign_mask |= (1u << t);
++		}
++	}
++	if (res->amc_mask != 0u) {
++		return res->reason = X1E_RPMH_FLUSH_LAYOUT;
++	}
++	for (uint32_t t = X1E_TCS_ACTIVE; t < X1E_TCS_ACTIVE + X1E_TCS_ACTIVE_N; t++) {
++		if (x1e_tcs_active_busy(io, t)) {
++			res->busy_mask |= (1u << t);
++		}
++	}
++	if (res->busy_mask != 0u) {
++		return res->reason = X1E_RPMH_FLUSH_BUSY;
++	}
++	/* 仅探针模式（未置任何写位）：只检查硬件状态，绝不触碰 TCS */
++	if ((mask & X1E_RPMH_MASK_WRITE_ANY) == 0u) {
++		return res->reason = X1E_RPMH_FLUSH_DRYRUN;
++	}
++	if (res->foreign_mask != 0u && (mask & X1E_RPMH_MASK_FORCE_FOREIGN) == 0u) {
++		return res->reason = X1E_RPMH_FLUSH_FOREIGN;
++	}
++
++	struct x1e_rpmh_plan local_plan;
++	struct x1e_rpmh_plan *plan = (out_plan != NULL) ? out_plan : &local_plan;
++	if (!x1e_rpmh_build_plan(db, mask, res->layout.ncmd, plan)) {
++		return res->reason = X1E_RPMH_FLUSH_FULL;
++	}
++	if (plan->total_sleep == 0u && plan->total_wake == 0u) {
++		return res->reason = X1E_RPMH_FLUSH_NO_VOTES;
++	}
++
++	/* 写入顺序：先双撤防 -> 写 WAKE 与 SLEEP 命令槽 -> 先武装 WAKE CMD_ENABLE -> 后武装 SLEEP CMD_ENABLE */
++	res->wrote = true;
++	bool ok = x1e_rpmh_disarm_sets(io, res);
++
++	for (uint32_t b = 0; ok && b < X1E_TCS_SET_N; b++) {
++		const struct x1e_rpmh_tcs_batch *wb = &plan->wake[b];
++		const uint32_t tcs = X1E_TCS_WAKE + b;
++		for (uint32_t c = 0; ok && c < wb->count; c++) {
++			const uint32_t msgid = wb->cmds[c].resp_req ? X1E_RPMH_MSGID_WAKE : X1E_RPMH_MSGID_SLEEP;
++			ok = x1e_rsc_wr_sync(io, x1e_tcs_cmd_reg(tcs, X1E_TCS_CMD_MSGID, c), msgid, res) &&
++			     x1e_rsc_wr_sync(io, x1e_tcs_cmd_reg(tcs, X1E_TCS_CMD_ADDR, c), wb->cmds[c].addr, res) &&
++			     x1e_rsc_wr_sync(io, x1e_tcs_cmd_reg(tcs, X1E_TCS_CMD_DATA, c), wb->cmds[c].data, res);
++		}
++	}
++	for (uint32_t b = 0; ok && b < X1E_TCS_SET_N; b++) {
++		const struct x1e_rpmh_tcs_batch *sb = &plan->sleep[b];
++		const uint32_t tcs = X1E_TCS_SLEEP + b;
++		for (uint32_t c = 0; ok && c < sb->count; c++) {
++			const uint32_t msgid = sb->cmds[c].resp_req ? X1E_RPMH_MSGID_WAKE : X1E_RPMH_MSGID_SLEEP;
++			ok = x1e_rsc_wr_sync(io, x1e_tcs_cmd_reg(tcs, X1E_TCS_CMD_MSGID, c), msgid, res) &&
++			     x1e_rsc_wr_sync(io, x1e_tcs_cmd_reg(tcs, X1E_TCS_CMD_ADDR, c), sb->cmds[c].addr, res) &&
++			     x1e_rsc_wr_sync(io, x1e_tcs_cmd_reg(tcs, X1E_TCS_CMD_DATA, c), sb->cmds[c].data, res);
++		}
++	}
++	/* 先武装 WAKE，确保永远不存在“无唤醒恢复集合的睡眠集合” */
++	for (uint32_t b = 0; ok && b < X1E_TCS_SET_N; b++) {
++		if (plan->wake[b].count > 0u) {
++			const uint32_t m = (plan->wake[b].count >= 32u) ? 0xFFFFFFFFu : ((1u << plan->wake[b].count) - 1u);
++			ok = x1e_rsc_wr_sync(io, x1e_tcs_reg(X1E_TCS_WAKE + b, X1E_TCS_CMD_ENABLE), m, res);
++		}
++	}
++	for (uint32_t b = 0; ok && b < X1E_TCS_SET_N; b++) {
++		if (plan->sleep[b].count > 0u) {
++			const uint32_t m = (plan->sleep[b].count >= 32u) ? 0xFFFFFFFFu : ((1u << plan->sleep[b].count) - 1u);
++			ok = x1e_rsc_wr_sync(io, x1e_tcs_reg(X1E_TCS_SLEEP + b, X1E_TCS_CMD_ENABLE), m, res);
++		}
++	}
++	if (!ok) {
++		(void)x1e_rpmh_disarm_sets(io, res);
++		return res->reason = X1E_RPMH_FLUSH_WRITE;
++	}
++	res->sleep_cmds = plan->total_sleep;
++	res->wake_cmds = plan->total_wake;
++	return res->reason = X1E_RPMH_FLUSH_OK;
++}
++
++/* ---- AOP SoC (aosd/cxsd/ddr) 与 DDR_STATS (0xB8) 统计采样 ---- */
++
++static inline uint64_t
++x1e_aop_rd64(const volatile uint32_t *base, uint32_t word_off)
++{
++	uint32_t lo = base[word_off];
++	uint32_t hi = base[word_off + 1u];
++	return ((uint64_t)hi << 32) | (uint64_t)lo;
++}
++
++static inline void
++x1e_aop_decode_tag(uint32_t raw, char out[5])
++{
++	/* X1E80100 AOP 统计标签按标准小端 ASCII 四字节存放 ("aosd"=0x64736f61, "cxsd"=0x64737863, "ddr "=0x20726464) */
++	uint8_t b[4] = {
++		(uint8_t)(raw & 0xFFu),
++		(uint8_t)((raw >> 8) & 0xFFu),
++		(uint8_t)((raw >> 16) & 0xFFu),
++		(uint8_t)((raw >> 24) & 0xFFu),
++	};
++	for (int i = 0; i < 4; i++) {
++		out[i] = (b[i] >= 0x20u && b[i] <= 0x7Eu) ? (char)b[i] : '.';
++	}
++	out[4] = '\0';
++}
++
++static inline void
++x1e_aop_stats_capture(const volatile uint32_t *stats_base, struct x1e_aop_stats_snap *out)
++{
++	memset(out, 0, sizeof(*out));
++	if (stats_base == NULL) {
++		return;
++	}
++	out->mapped = true;
++	for (uint32_t i = 0; i < X1E_AOP_SOC_RECORDS; i++) {
++		const uint32_t w = (X1E_AOP_SOC_OFF + i * X1E_AOP_SOC_STRIDE) >> 2;
++		struct x1e_aop_soc_rec *r = &out->soc[i];
++		r->raw_type = stats_base[w + 0u];
++		x1e_aop_decode_tag(r->raw_type, r->name);
++		r->count = stats_base[w + 1u];
++		r->last_entered = x1e_aop_rd64(stats_base, w + 2u);
++		r->last_exited = x1e_aop_rd64(stats_base, w + 4u);
++		r->accumulated = x1e_aop_rd64(stats_base, w + 6u);
++	}
++	const uint32_t dw = X1E_AOP_DDR_OFF >> 2;
++	out->ddr_magic = stats_base[dw + 0u];
++	out->ddr_count = stats_base[dw + 1u];
++	if (out->ddr_magic == X1E_AOP_DDR_MAGIC && out->ddr_count <= X1E_AOP_DDR_MAX_MODES) {
++		out->ddr_valid = true;
++		for (uint32_t i = 0; i < out->ddr_count; i++) {
++			const uint32_t off = dw + 2u + i * 4u;
++			out->ddr[i].name = stats_base[off + 0u];
++			out->ddr[i].count = stats_base[off + 1u];
++			out->ddr[i].duration = x1e_aop_rd64(stats_base, off + 2u);
++		}
++	}
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _ARM64_X1E_RPMH_SLEEP_H_ */
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -39,6 +39,7 @@
+  */
+ 
+ #include <arm64/x1e_s2idle.h>
++#include <arm64/x1e_rpmh_sleep.h>
+ #include <arm64/proc_reg.h>
+ #include <arm/cpu_data_internal.h>
+ #include <arm/cpu_internal.h>
+@@ -125,6 +126,42 @@
+ 
+ static uint32_t x1e_sleep_psci = 1u;
+ static uint32_t x1e_sleep_mask_irq = 1u;
++static uint32_t x1e_sleep_rpmh_mask =
++    (X1E_RPMH_MASK_BCM | X1E_RPMH_MASK_DDR_ZERO | X1E_RPMH_MASK_MM_BCM |
++     X1E_RPMH_MASK_CORE_ARC | X1E_RPMH_MASK_MXC_ARC); /* 0x546: 0045 verified default */
++static volatile uint32_t *x1e_rsc_drv2 = NULL;
++static volatile uint32_t *x1e_cmddb = NULL;
++static volatile uint32_t *x1e_rpmh_stats = NULL;
++static struct x1e_rpmh_db x1e_rpmh_db_inst;
++static struct x1e_rpmh_plan x1e_rpmh_plan_inst;
++static struct x1e_rpmh_flush_result x1e_rpmh_last_flush;
++static struct x1e_rpmh_flush_result x1e_rpmh_last_disarm;
++static struct x1e_aop_stats_snap x1e_aop_enter_snap;
++static struct x1e_aop_stats_snap x1e_aop_wake_snap;
++static bool x1e_rpmh_stale = false;
++
++static uint32_t
++x1e_rsc_io_rd(void *ctx, uint32_t off)
++{
++	const volatile uint32_t *base = (const volatile uint32_t *)ctx;
++	return base[off >> 2];
++}
++
++static void
++x1e_rsc_io_wr(void *ctx, uint32_t off, uint32_t val)
++{
++	volatile uint32_t *base = (volatile uint32_t *)ctx;
++	base[off >> 2] = val;
++	__builtin_arm_dsb(DSB_SY);
++}
++
++static void
++x1e_rsc_io_pause(void *ctx __unused)
++{
++	for (volatile int i = 0; i < 32; i++) {
++		__builtin_arm_yield();
++	}
++}
+ static int x1e_boot_cluster = 0;
+ static uint32_t x1e_cl_total[3];
+ static _Atomic uint32_t x1e_cl_active[3];
+@@ -346,6 +383,27 @@
+ 	}
+ 	x1e_gicr = (volatile uint8_t *)ml_io_map(X1E_GICR_PHYS, X1E_GICR_SIZE);
+ 
++	x1e_rsc_drv2   = (volatile uint32_t *)ml_io_map(X1E_APPS_RSC_DRV2_PHYS, X1E_APPS_RSC_WINDOW);
++	x1e_cmddb      = (volatile uint32_t *)ml_io_map(X1E_CMD_DB_PHYS, X1E_CMD_DB_SIZE);
++	x1e_rpmh_stats = (volatile uint32_t *)ml_io_map(X1E_RPMH_STATS_PHYS, X1E_RPMH_STATS_SIZE);
++	if (x1e_cmddb != NULL) {
++		(void)x1e_rpmh_parse_cmddb(&x1e_rpmh_db_inst, x1e_cmddb, X1E_CMD_DB_SIZE);
++	}
++	if (x1e_rsc_drv2 != NULL && x1e_rpmh_db_inst.parsed) {
++		struct x1e_rsc_io rio = {
++			.ctx = (void *)(uintptr_t)x1e_rsc_drv2,
++			.rd = x1e_rsc_io_rd,
++			.wr = x1e_rsc_io_wr,
++			.pause = x1e_rsc_io_pause,
++		};
++		x1e_rpmh_scan_boot_active_tcs(&x1e_rpmh_db_inst, &rio);
++	}
++	printf("[x1e-rpmh] ready: parsed=%d res=%u bcm=%u arc=%u rsc=%d stats=%d mask=%#x\n",
++	    x1e_rpmh_db_inst.parsed ? 1 : 0, x1e_rpmh_db_inst.res_count,
++	    x1e_rpmh_db_inst.bcm_count, x1e_rpmh_db_inst.arc_count,
++	    x1e_rsc_drv2 != NULL ? 1 : 0, x1e_rpmh_stats != NULL ? 1 : 0,
++	    x1e_sleep_rpmh_mask);
++
+ 	printf("[x1e-sleep] hw ready: lid(gpio92)=%d kbd(gpio67)=%d tpad(gpio3)=%d pon_apid=%d gwdt=%d gicd_words=%u\n",
+ 	    x1e_read_tlmm_io(x1e_gpio92), x1e_read_tlmm_io(x1e_gpio67),
+ 	    x1e_read_tlmm_io(x1e_gpio3), x1e_pon_apid,
+@@ -1107,10 +1165,42 @@
+ 		x1e_klog_flush_fn();
+ 	}
+ 
++	struct x1e_rsc_io rpmh_io = {
++		.ctx = (void *)(uintptr_t)x1e_rsc_drv2,
++		.rd = x1e_rsc_io_rd,
++		.wr = x1e_rsc_io_wr,
++		.pause = x1e_rsc_io_pause,
++	};
++	x1e_aop_stats_capture(x1e_rpmh_stats, &x1e_aop_enter_snap);
++	memset(&x1e_rpmh_last_flush, 0, sizeof(x1e_rpmh_last_flush));
++	memset(&x1e_rpmh_last_disarm, 0, sizeof(x1e_rpmh_last_disarm));
++	{
++		disable_preemption();
++		boolean_t r_istate = ml_set_interrupts_enabled(FALSE);
++		(void)x1e_rpmh_flush_irqs_off(&rpmh_io, &x1e_rpmh_db_inst,
++		    x1e_sleep_rpmh_mask, x1e_rpmh_stale, &x1e_rpmh_plan_inst, &x1e_rpmh_last_flush);
++		ml_set_interrupts_enabled(r_istate);
++		enable_preemption();
++	}
++
+ 	/* 3. Low-power poll loop on boot CPU */
+ 	bool ipi = false;
+ 	int reason = x1e_s2idle_loop(cnt0, lid_base, kbd_base, tpad_base, &ipi);
+ 	const uint64_t cnt1 = x1e_cntvct();
++
++	if (x1e_rpmh_last_flush.wrote && rpmh_io.wr != NULL) {
++		disable_preemption();
++		boolean_t d_istate = ml_set_interrupts_enabled(FALSE);
++		if (!x1e_rpmh_disarm_sets(&rpmh_io, &x1e_rpmh_last_disarm)) {
++			x1e_rpmh_stale = true;
++		}
++		ml_set_interrupts_enabled(d_istate);
++		enable_preemption();
++	} else {
++		x1e_rpmh_last_disarm.disarmed_ok = true;
++	}
++	x1e_aop_stats_capture(x1e_rpmh_stats, &x1e_aop_wake_snap);
++
+ 	if (masked_gicd_regs != 0u) {
+ 		x1e_gicd_restore_spis(saved_gicd_en, masked_gicd_regs);
+ 	} else {
+@@ -1119,6 +1209,21 @@
+ 	printf("[x1e-sleep] suspend %u loop exited reason=%s(%d) irq=%u ms=%llu polls=%llu\n",
+ 	    n, x1e_s2idle_reason_name(reason), reason, x1e_sleep_last_irq,
+ 	    ((cnt1 - cnt0) * 1000ULL) / frq, x1e_sleep_last_polls);
++	printf("[x1e-rpmh] suspend %u: %s(%d) mask=%#x s=%u w=%u disarm=%d stale=%d foreign=%#x busy=%#x bad=%#x(%#x/%#x) %s=+%u(%llums) %s=+%u(%llums) %s=+%u(%llums)\n",
++	    n, x1e_rpmh_flush_reason_name(x1e_rpmh_last_flush.reason), x1e_rpmh_last_flush.reason,
++	    x1e_rpmh_last_flush.mask_used, x1e_rpmh_last_flush.sleep_cmds, x1e_rpmh_last_flush.wake_cmds,
++	    x1e_rpmh_last_disarm.disarmed_ok ? 1 : 0, x1e_rpmh_stale ? 1 : 0,
++	    x1e_rpmh_last_flush.foreign_mask, x1e_rpmh_last_flush.busy_mask,
++	    x1e_rpmh_last_flush.bad_reg, x1e_rpmh_last_flush.bad_seen, x1e_rpmh_last_flush.bad_want,
++	    x1e_aop_wake_snap.soc[0].name,
++	    x1e_aop_wake_snap.soc[0].count - x1e_aop_enter_snap.soc[0].count,
++	    ((x1e_aop_wake_snap.soc[0].accumulated - x1e_aop_enter_snap.soc[0].accumulated) * 1000ULL) / frq,
++	    x1e_aop_wake_snap.soc[1].name,
++	    x1e_aop_wake_snap.soc[1].count - x1e_aop_enter_snap.soc[1].count,
++	    ((x1e_aop_wake_snap.soc[1].accumulated - x1e_aop_enter_snap.soc[1].accumulated) * 1000ULL) / frq,
++	    x1e_aop_wake_snap.soc[2].name,
++	    x1e_aop_wake_snap.soc[2].count - x1e_aop_enter_snap.soc[2].count,
++	    ((x1e_aop_wake_snap.soc[2].accumulated - x1e_aop_enter_snap.soc[2].accumulated) * 1000ULL) / frq);
+ 	printf("[x1e-sleep] suspend %u psci: ss3=%llu den=%llu err=%llu(rc=%d) sec=%llu cl=%llu sden=%llu serr=%llu(rc=%d) gicd_regs=%u\n",
+ 	    n, x1e_psci_ss3_ok, x1e_psci_ss3_den, x1e_psci_ss3_err, x1e_psci_ss3_last_rc,
+ 	    os_atomic_load(&x1e_psci_sec_ok, relaxed),
+@@ -1266,6 +1371,8 @@
+ 	}
+ 	PE_parse_boot_argn("x1e-sleep-psci", &x1e_sleep_psci, sizeof(x1e_sleep_psci));
+ 	PE_parse_boot_argn("x1e-sleep-mask-irq", &x1e_sleep_mask_irq, sizeof(x1e_sleep_mask_irq));
++	PE_parse_boot_argn("x1e-sleep-rpmh-mask", &x1e_sleep_rpmh_mask, sizeof(x1e_sleep_rpmh_mask));
++	x1e_sleep_rpmh_mask &= ~(X1E_RPMH_MASK_XO_ARC | X1E_RPMH_MASK_LNOC_XO2);
+ 	uint32_t max_s = 0u;
+ 	if (PE_parse_boot_argn("x1e-sleep-max", &max_s, sizeof(max_s))) {
+ 		x1e_sleep_set_max_secs(max_s);

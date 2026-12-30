@@ -48,3 +48,15 @@
 0048-x1e-runtime-psci-cpu-idle.patch
 0049-x1e-clear-sigpdisabled-and-10core-idle.patch
 0050-x1e-uefi-rtc-boot-epoch.patch
+0051-x1e-s2idle-mask-wifi-msi-and-diag.patch
+0052-x1e-pm-ptrauth-override-checks.patch
+0053-x1e-s2idle-cval-and-ring-flush.patch
+0054-x1e-s2idle-park-kick-and-abort-safety.patch
+0055-x1e-s2idle-park-diag-gicr.patch
+0056-x1e-s2idle-psci-ss3-and-gicd-mask.patch
+0057-x1e-s2idle-rpmh-sleep-tcs.patch
+0058-x1e-s2idle-native-deep-psci-pd.patch
+0059-x1e-s2idle-deep-diag-sysctls.patch
+0060-x1e-s2idle-deep-gwdt-escort.patch
+0061-x1e-s2idle-deep-step-trace.patch
+0062-x1e-s2idle-cpu-off-stuck-diag.patch

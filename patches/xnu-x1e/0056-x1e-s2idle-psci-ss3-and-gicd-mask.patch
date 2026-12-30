@@ -1,0 +1,302 @@
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -481,6 +481,21 @@
+ 	}
+ }
+ 
++int32_t x1e_psci_sleep_suspend(uint32_t state);
++
++int32_t
++x1e_psci_sleep_suspend(uint32_t state)
++{
++	if ((state & ((1u << 16) | (1u << 30))) != 0u) {
++		return X1E_PSCI_RET_INVALID_PARAMS;
++	}
++	if (os_atomic_load(&x1e_psci_ready, acquire) == 0 ||
++	    os_atomic_load(&x1e_psci_osi_active, acquire) == 0) {
++		return X1E_PSCI_RET_NOT_SUPPORTED;
++	}
++	return x1e_psci_smc4(X1E_PSCI_FN_CPU_SUSPEND_64, (uint64_t)state, 0ULL, 0ULL);
++}
++
+ int x1e_cpu_idle_get_mode(void);
+ int x1e_cpu_idle_set_mode(int new_mode);
+ uint32_t x1e_cpu_idle_get_min_us(void);
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -116,6 +116,36 @@
+ static uint32_t x1e_sleep_wifi_msi_masked = 0u;
+ extern void (* volatile x1e_klog_flush_fn)(void);
+ extern int x1e_cpu_idle_get_mode(void);
++extern int32_t x1e_psci_sleep_suspend(uint32_t state);
++
++#define X1E_PSCI_STATE_CORE_RET   0x00000004u
++#define X1E_PSCI_STATE_CLUST_0    0x01000044u
++#define X1E_PSCI_STATE_SYS_SS3    0x0200C354u
++#define X1E_PSCI_RET_DENIED       (-3)
++
++static uint32_t x1e_sleep_psci = 1u;
++static uint32_t x1e_sleep_mask_irq = 1u;
++static int x1e_boot_cluster = 0;
++static uint32_t x1e_cl_total[3];
++static _Atomic uint32_t x1e_cl_active[3];
++static _Atomic uint64_t x1e_psci_sec_ok = 0ULL;
++static _Atomic uint64_t x1e_psci_sec_cl_ok = 0ULL;
++static _Atomic uint64_t x1e_psci_sec_den = 0ULL;
++static _Atomic uint64_t x1e_psci_sec_err = 0ULL;
++static uint64_t x1e_psci_ss3_ok = 0ULL;
++static uint64_t x1e_psci_ss3_den = 0ULL;
++static uint64_t x1e_psci_ss3_err = 0ULL;
++static int32_t  x1e_psci_ss3_last_rc = 0;
++static _Atomic int32_t x1e_psci_sec_last_rc = 0;
++
++static inline uint32_t
++x1e_s2idle_cluster_idx(int cpu)
++{
++	if (ml_get_max_cpu_number() == 9) {
++		return (cpu < 4) ? 0u : ((cpu < 7) ? 1u : 2u);
++	}
++	return (uint32_t)cpu >> 2u;
++}
+ 
+ static thread_t x1e_park_threads[MAX_CPUS];
+ static uint32_t x1e_park_want = 0u;
+@@ -459,8 +489,54 @@
+ 		if (frozen) {
+ 			os_atomic_or(&x1e_frozen_ack, 1u << cpu, release);
+ 		}
+-		__builtin_arm_dsb(DSB_SY);
+-		__builtin_arm_wfi();
++		if (frozen && x1e_sleep_psci &&
++		    os_atomic_load(&x1e_park_release, acquire) == 0u &&
++		    __builtin_arm_rsr64("ISR_EL1") == 0u) {
++			uint32_t cl = x1e_s2idle_cluster_idx(cpu);
++			uint32_t st = X1E_PSCI_STATE_CORE_RET;
++			bool try_cl = false;
++			if (cl < 3u) {
++				uint32_t seq = os_atomic_inc(&x1e_cl_active[cl], acq_rel);
++				if ((int)cl != x1e_boot_cluster && x1e_cl_total[cl] > 0u && seq == x1e_cl_total[cl]) {
++					st = X1E_PSCI_STATE_CLUST_0;
++					try_cl = true;
++				}
++			}
++			__builtin_arm_dsb(DSB_SY);
++			int32_t rc = x1e_psci_sleep_suspend(st);
++			if (rc == 0) {
++				os_atomic_inc(&x1e_psci_sec_ok, relaxed);
++				if (try_cl) {
++					os_atomic_inc(&x1e_psci_sec_cl_ok, relaxed);
++				}
++			} else if (rc == X1E_PSCI_RET_DENIED && try_cl) {
++				os_atomic_inc(&x1e_psci_sec_den, relaxed);
++				rc = x1e_psci_sleep_suspend(X1E_PSCI_STATE_CORE_RET);
++				if (rc == 0) {
++					os_atomic_inc(&x1e_psci_sec_ok, relaxed);
++				} else {
++					os_atomic_store(&x1e_psci_sec_last_rc, rc, relaxed);
++					os_atomic_inc(&x1e_psci_sec_err, relaxed);
++					__builtin_arm_dsb(DSB_SY);
++					__builtin_arm_wfi();
++				}
++			} else {
++				if (rc == X1E_PSCI_RET_DENIED) {
++					os_atomic_inc(&x1e_psci_sec_den, relaxed);
++				} else {
++					os_atomic_store(&x1e_psci_sec_last_rc, rc, relaxed);
++					os_atomic_inc(&x1e_psci_sec_err, relaxed);
++				}
++				__builtin_arm_dsb(DSB_SY);
++				__builtin_arm_wfi();
++			}
++			if (cl < 3u) {
++				os_atomic_dec(&x1e_cl_active[cl], acq_rel);
++			}
++		} else {
++			__builtin_arm_dsb(DSB_SY);
++			__builtin_arm_wfi();
++		}
+ 		if (os_atomic_load(&x1e_park_release, acquire) != 0u) {
+ 			break;
+ 		}
+@@ -603,6 +679,54 @@
+ 	x1e_sleep_wifi_msi_masked = 0u;
+ }
+ 
++static inline bool x1e_intid_is_ipi(uint32_t id);
++
++static uint32_t
++x1e_gicd_mask_spis(uint32_t *saved_en, uint32_t max_regs)
++{
++	if (!x1e_sleep_mask_irq || x1e_gicd == NULL || x1e_gicd_nregs <= 1u) {
++		return 0u;
++	}
++	uint32_t nregs = x1e_gicd_nregs;
++	if (nregs > max_regs) {
++		nregs = max_regs;
++	}
++	for (uint32_t i = 1u; i < nregs; i++) {
++		uint32_t en = x1e_gicd[X1E_GICD_ISENABLER + i];
++		saved_en[i] = en;
++		uint32_t keep = 0u;
++		uint32_t base = i * 32u;
++		for (uint32_t b = 0u; b < 32u; b++) {
++			uint32_t id = base + b;
++			if (id >= 1020u || x1e_intid_is_ipi(id)) {
++				keep |= (1u << b);
++			}
++		}
++		uint32_t clr = en & ~keep;
++		if (clr != 0u) {
++			x1e_gicd[X1E_GICD_ICENABLER + i] = clr;
++		}
++	}
++	__builtin_arm_dsb(DSB_SY);
++	__builtin_arm_isb(ISB_SY);
++	return nregs;
++}
++
++static void
++x1e_gicd_restore_spis(const uint32_t *saved_en, uint32_t nregs)
++{
++	if (nregs <= 1u || x1e_gicd == NULL) {
++		return;
++	}
++	for (uint32_t i = 1u; i < nregs; i++) {
++		if (saved_en[i] != 0u) {
++			x1e_gicd[X1E_GICD_ISENABLER + i] = saved_en[i];
++		}
++	}
++	__builtin_arm_dsb(DSB_SY);
++	__builtin_arm_isb(ISB_SY);
++}
++
+ /* ---- Boot CPU S2Idle loop & wake detection ---- */
+ 
+ static inline void
+@@ -711,7 +835,28 @@
+ 
+ 		x1e_timer_in(poll_ticks);
+ 		__builtin_arm_dsb(DSB_SY);
+-		__builtin_arm_wfi();
++		if (x1e_sleep_psci && x1e_psci_ss3_err < 4u) {
++			int32_t rc = x1e_psci_sleep_suspend(X1E_PSCI_STATE_SYS_SS3);
++			if (rc == 0) {
++				x1e_psci_ss3_ok++;
++			} else {
++				if (rc == X1E_PSCI_RET_DENIED) {
++					x1e_psci_ss3_den++;
++				} else {
++					x1e_psci_ss3_last_rc = rc;
++					x1e_psci_ss3_err++;
++				}
++				rc = x1e_psci_sleep_suspend(X1E_PSCI_STATE_CLUST_0);
++				if (rc != 0) {
++					rc = x1e_psci_sleep_suspend(X1E_PSCI_STATE_CORE_RET);
++					if (rc != 0) {
++						__builtin_arm_wfi();
++					}
++				}
++			}
++		} else {
++			__builtin_arm_wfi();
++		}
+ 
+ 		uint32_t id = x1e_take_pending_int(ipi);
+ 		if (id == X1E_INTID_VTIMER) {
+@@ -747,11 +892,29 @@
+ 
+ 	/* 1. Park secondary CPUs */
+ 	uint32_t want = 0u;
++	x1e_boot_cluster = (int)x1e_s2idle_cluster_idx(boot);
++	for (int c = 0; c < 3; c++) {
++		x1e_cl_total[c] = 0u;
++		os_atomic_store(&x1e_cl_active[c], 0u, release);
++	}
++	os_atomic_store(&x1e_psci_sec_ok, 0ULL, relaxed);
++	os_atomic_store(&x1e_psci_sec_cl_ok, 0ULL, relaxed);
++	os_atomic_store(&x1e_psci_sec_den, 0ULL, relaxed);
++	os_atomic_store(&x1e_psci_sec_err, 0ULL, relaxed);
++	os_atomic_store(&x1e_psci_sec_last_rc, 0, relaxed);
++	x1e_psci_ss3_ok = 0ULL;
++	x1e_psci_ss3_den = 0ULL;
++	x1e_psci_ss3_err = 0ULL;
++	x1e_psci_ss3_last_rc = 0;
+ 	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+ 		if (cpu != boot && x1e_park_threads[cpu] != THREAD_NULL &&
+ 		    cpu_to_processor(cpu) != PROCESSOR_NULL &&
+ 		    cpu_to_processor(cpu)->state != PROCESSOR_OFF_LINE) {
+ 			want |= (1u << cpu);
++			uint32_t cl = x1e_s2idle_cluster_idx(cpu);
++			if (cl < 3u) {
++				x1e_cl_total[cl]++;
++			}
+ 		}
+ 	}
+ 	printf("[x1e-sleep] suspend %u enter (lid=%d kbd=%d tpad=%d max_s=%u poll=%u ms idle=%d want=%#x pre_wdt=%#x/%#x)\n",
+@@ -920,16 +1083,22 @@
+ 		return X1E_WAKE_ABORTED;
+ 	}
+ 
+-	x1e_wifi_msi_mask();
+-	if (x1e_sleep_wifi_msi_masked) {
+-		printf("[x1e-sleep] suspend %u masking Wi-Fi PCIe4 MSI INTID %u..%u (en=%#x)\n",
+-		    n, X1E_WIFI_MSI_INTID_FIRST, X1E_WIFI_MSI_INTID_LAST, x1e_sleep_wifi_msi_saved);
+-	}
+-
+ 	if (quiesce != NULL) {
+ 		quiesce();
+ 	}
+ 
++	uint32_t saved_gicd_en[32] = { 0 };
++	uint32_t masked_gicd_regs = 0u;
++	if (x1e_sleep_mask_irq) {
++		masked_gicd_regs = x1e_gicd_mask_spis(saved_gicd_en, 32u);
++	} else {
++		x1e_wifi_msi_mask();
++		if (x1e_sleep_wifi_msi_masked) {
++			printf("[x1e-sleep] suspend %u masking Wi-Fi PCIe4 MSI INTID %u..%u (en=%#x)\n",
++			    n, X1E_WIFI_MSI_INTID_FIRST, X1E_WIFI_MSI_INTID_LAST, x1e_sleep_wifi_msi_saved);
++		}
++	}
++
+ 	const uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
+ 	const uint64_t cval = __builtin_arm_rsr64("CNTV_CVAL_EL0");
+ 	const uint64_t abs0 = mach_absolute_time();
+@@ -942,10 +1111,22 @@
+ 	bool ipi = false;
+ 	int reason = x1e_s2idle_loop(cnt0, lid_base, kbd_base, tpad_base, &ipi);
+ 	const uint64_t cnt1 = x1e_cntvct();
+-	x1e_wifi_msi_restore();
++	if (masked_gicd_regs != 0u) {
++		x1e_gicd_restore_spis(saved_gicd_en, masked_gicd_regs);
++	} else {
++		x1e_wifi_msi_restore();
++	}
+ 	printf("[x1e-sleep] suspend %u loop exited reason=%s(%d) irq=%u ms=%llu polls=%llu\n",
+ 	    n, x1e_s2idle_reason_name(reason), reason, x1e_sleep_last_irq,
+ 	    ((cnt1 - cnt0) * 1000ULL) / frq, x1e_sleep_last_polls);
++	printf("[x1e-sleep] suspend %u psci: ss3=%llu den=%llu err=%llu(rc=%d) sec=%llu cl=%llu sden=%llu serr=%llu(rc=%d) gicd_regs=%u\n",
++	    n, x1e_psci_ss3_ok, x1e_psci_ss3_den, x1e_psci_ss3_err, x1e_psci_ss3_last_rc,
++	    os_atomic_load(&x1e_psci_sec_ok, relaxed),
++	    os_atomic_load(&x1e_psci_sec_cl_ok, relaxed),
++	    os_atomic_load(&x1e_psci_sec_den, relaxed),
++	    os_atomic_load(&x1e_psci_sec_err, relaxed),
++	    os_atomic_load(&x1e_psci_sec_last_rc, relaxed),
++	    masked_gicd_regs);
+ 	if (x1e_klog_flush_fn != NULL) {
+ 		x1e_klog_flush_fn();
+ 	}
+@@ -1080,9 +1261,11 @@
+ 	PE_parse_boot_argn("x1e-sleep-poll", &x1e_sleep_poll_ms, sizeof(x1e_sleep_poll_ms));
+ 	if (x1e_sleep_poll_ms < 10u) {
+ 		x1e_sleep_poll_ms = 10u;
+-	} else if (x1e_sleep_poll_ms > 500u) {
+-		x1e_sleep_poll_ms = 500u;
++	} else if (x1e_sleep_poll_ms > 5000u) {
++		x1e_sleep_poll_ms = 5000u;
+ 	}
++	PE_parse_boot_argn("x1e-sleep-psci", &x1e_sleep_psci, sizeof(x1e_sleep_psci));
++	PE_parse_boot_argn("x1e-sleep-mask-irq", &x1e_sleep_mask_irq, sizeof(x1e_sleep_mask_irq));
+ 	uint32_t max_s = 0u;
+ 	if (PE_parse_boot_argn("x1e-sleep-max", &max_s, sizeof(max_s))) {
+ 		x1e_sleep_set_max_secs(max_s);

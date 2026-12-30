@@ -1,0 +1,496 @@
+--- a/ArmCpu/ArmCpu.cpp
++++ b/ArmCpu/ArmCpu.cpp
+@@ -12,12 +12,31 @@
+ extern "C" void rtclock_intr (unsigned int);
+ // Kernel-internal entries used for secondary CPU startup (Darwin 23 osfmk).
+ extern "C" vm_offset_t ml_static_vtop (vm_offset_t);
+-extern "C" char LowResetVectorBase[], LowResetVectorEnd[], ResetHandlerData[], const_boot_args[];
++extern "C" char LowResetVectorBase[], LowResetVectorEnd[], ResetHandlerData[], const_boot_args[], bootstrap_pagetables[];
++extern "C" uint64_t cpu_ttep;
+ extern "C" kern_return_t processor_start (processor_t);
++extern "C" void processor_sleep (processor_t);
++extern "C" void processor_wake (processor_t);
++extern "C" void processor_wait_for_start (processor_t, uint8_t);
++extern "C" void sched_override_available_cores_for_sleep (void);
++extern "C" void sched_restore_available_cores_after_sleep (void);
++extern "C" bool sched_is_cpu_init_completed (void);
++extern "C" void ml_cpu_init_completed (void);
++extern "C" void ml_arm_sleep (void);
++extern "C" void ml_set_is_quiescing (boolean_t);
+ extern "C" kern_return_t kernel_thread_start (void (*) (void *, wait_result_t), void *, thread_t *);
+ extern "C" void thread_deallocate (thread_t);
+ extern "C" thread_t current_thread (void);
+ extern "C" kern_return_t thread_terminate (thread_t);
++extern "C" {
++extern volatile uint64_t x1e_sys_suspend_entry;
++extern volatile uint64_t x1e_sys_suspend_context;
++extern volatile int64_t  x1e_sys_suspend_result;
++extern volatile uint32_t x1e_sys_suspend_off;
++extern void x1e_pd_fb_step (uint32_t slot, uint32_t bgra);
++}
++
++#define ARMCPU_SMP_SLOTS 16
+ 
+ extern "C" {
+ volatile uint32_t armcpu_registered = 0;
+@@ -29,7 +48,7 @@
+ // Boot core's own GIC registers read back once after enabling (own frame, the same one just written): 0 IGROUPR0, 1 ISENABLER0, 2 GICD_CTLR,
+ // 3 GICD_TYPER, 4 IGRPMODR0, 5 ICC_PMR_EL1, 6 ICC_IGRPEN1_EL1, 7 ICC_SRE_EL1.
+ volatile uint32_t armcpu_gic_boot[8];
+-volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];   // per logical core: architectural timer interrupts and SGI 0 taken
++volatile uint32_t armcpu_core_timer[ARMCPU_SMP_SLOTS], armcpu_core_sgi[ARMCPU_SMP_SLOTS];   // per logical core: architectural timer interrupts and SGI 0 taken
+ static bool gSpiIpi = false;                // boot-arg armcpu-spi-ipi=1: IPIs are software-pended SPIs 1008+core routed to that core (ICC_SGI1R_EL1 generates nothing on this board)
+ static bool gSelfIpi = false;               // boot-arg armcpu-self-ipi=1: every core sends itself SGI 0 from initCPU
+ volatile uint32_t armcpu_irq_phase = 0,armcpu_irq_id = 1023;
+@@ -37,13 +56,12 @@
+ // Secondary-CPU bring-up evidence (sheng-smp=1). Step values: 1 nub started, 2 registered, 3 start thread running,
+ // 4 PSCI CPU_ON issued, 5 entered initCPU on the new core, 6 GIC redistributor ready, 7 running.
+ volatile uint32_t armcpu_smp_requested = 0, armcpu_smp_running = 0, armcpu_smp_conduit = 0;
+-volatile uint32_t armcpu_smp_step[8], armcpu_smp_mpidr[8], armcpu_smp_seen_mpidr[8], armcpu_smp_fail[8], armcpu_boot_mpidr = 0;
++volatile uint32_t armcpu_smp_step[ARMCPU_SMP_SLOTS], armcpu_smp_mpidr[ARMCPU_SMP_SLOTS], armcpu_smp_seen_mpidr[ARMCPU_SMP_SLOTS], armcpu_smp_fail[ARMCPU_SMP_SLOTS], armcpu_boot_mpidr = 0;
+ // System registers seen on each secondary core at initCPU entry: CurrentEL, SCTLR_EL1, TCR_EL1, MAIR_EL1 (low words), MIDR_EL1.
+-volatile uint32_t armcpu_smp_sys[8][5], armcpu_boot_sys[5];
+-volatile int32_t armcpu_smp_psci_rc[8];
++volatile uint32_t armcpu_smp_sys[ARMCPU_SMP_SLOTS][5], armcpu_boot_sys[5];
++volatile int32_t armcpu_smp_psci_rc[ARMCPU_SMP_SLOTS];
+ }
+ 
+-#define ARMCPU_SMP_SLOTS 8
+ 
+ class ArmCpu : public IOCPU {
+   OSDeclareDefaultStructors (ArmCpu)
+@@ -89,7 +107,7 @@
+ // Redistributor ISENABLER0: SGIs 0..15 (only SGI 0 is used by the kernel; the others let the self-SGI probe tell which INTIDs the GIC accepts) and PPI 27.
+ static const uint32_t kSgiPpiEnable = 0xffffU | (1U << 27);
+ 
+-static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
++static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1019 stand for 'IPI to logical core 0..11'
+ 
+ static uint32_t read32 (uintptr_t base, unsigned offset)
+ {
+@@ -101,6 +119,32 @@
+   *reinterpret_cast<volatile uint32_t *>(base + offset) = value;
+ }
+ 
++/* Gunyah ESR_EL2.ISV=1 安全单寄存器零偏移 GICD 读写辅助函数（严禁多寄存器/writeback） */
++static uint8_t gicRead8 (uintptr_t addr)
++{
++  uint32_t val;
++  __asm__ volatile ("ldrb %w0, [%1]" : "=r" (val) : "r" (addr) : "memory");
++  return static_cast<uint8_t> (val);
++}
++
++static void gicWrite8 (uintptr_t addr, uint8_t val)
++{
++  uint32_t v = val;
++  __asm__ volatile ("strb %w0, [%1]" :: "r" (v), "r" (addr) : "memory");
++}
++
++static uint64_t gicRead64 (uintptr_t addr)
++{
++  uint64_t val;
++  __asm__ volatile ("ldr %0, [%1]" : "=r" (val) : "r" (addr) : "memory");
++  return val;
++}
++
++static void gicWrite64 (uintptr_t addr, uint64_t val)
++{
++  __asm__ volatile ("str %0, [%1]" :: "r" (val), "r" (addr) : "memory");
++}
++
+ // Distributor side of the software IPI of logical core `core`: group 1, edge-triggered, priority 0x80, routed to affinity `aff`, enabled.
+ static void spiIpiConfigure (uintptr_t dist, uint32_t core, uint64_t aff)
+ {
+@@ -155,6 +199,12 @@
+ // Secondary nubs never wait for the boot CPU (IOSleep needs the timer that only the boot nub enables): they queue here and
+ // the boot nub, or a late secondary once the boot CPU is registered, finishes them.
+ static class ArmCpu *volatile gPending[ARMCPU_SMP_SLOTS];
++static class ArmCpu *gCpuByLogical[ARMCPU_SMP_SLOTS];
++static uint64_t gSpiCpuAffinity[ARMCPU_SMP_SLOTS];
++static volatile uint32_t gSpiCpuReady[ARMCPU_SMP_SLOTS];
++static class ArmCpu *gBootCpu = nullptr;
++static volatile uint32_t gSysSuspendArmed = 0;
++static volatile uint32_t gSysSuspendRunQuiesce = 0;
+ static volatile uint32_t gBootRegistered = 0;
+ static bool gRemoteGic = false; // sheng-smp-gic=1: the boot CPU prepares a new core's redistributor before CPU_ON
+ 
+@@ -172,6 +222,102 @@
+ volatile uint32_t armcpu_spi_unhandled_id = 0;
+ }
+ 
++/* 原生 PSCI_SYSTEM_SUSPEND 跨 CXSD 掉电的 GICD 完整保存与恢复（移植自 Trogdor 实机方案） */
++struct ArmCpuSpiState {
++  uint8_t  group;
++  uint8_t  enabled;
++  uint8_t  edge;
++  uint8_t  priority;
++  uint64_t router;
++};
++static ArmCpuSpiState gSpiSaved[ARMCPU_SPI_SLOTS];
++static uint32_t gSpiSavedCount = 0;
++static uint32_t gDistCtlrSaved = 0;
++static uint32_t gLastGicKept = 0;
++static uint32_t gLastGicCtlr = 0;
++static void cleanToMemory (const void *start, size_t length);
++
++static void saveGic (void)
++{
++  if (gDist == 0) { return; }
++  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
++  for (uint32_t slot = 0; slot < used && slot < ARMCPU_SPI_SLOTS; slot++) {
++    const uint32_t intid = gSpi[slot].id;
++    const uint32_t word = (intid / 32) * 4;
++    const uint32_t bit = 1U << (intid % 32);
++    const unsigned cfg = 0xc00 + (intid / 16) * 4;
++    const unsigned shift = (intid % 16) * 2 + 1;
++    gSpiSaved[slot].group    = (read32 (gDist, 0x80 + word) & bit) ? 1 : 0;
++    gSpiSaved[slot].enabled  = (read32 (gDist, 0x100 + word) & bit) ? 1 : 0;
++    gSpiSaved[slot].edge     = static_cast<uint8_t> ((read32 (gDist, cfg) >> shift) & 1U);
++    gSpiSaved[slot].priority = gicRead8 (gDist + 0x400 + intid);
++    gSpiSaved[slot].router   = gicRead64 (gDist + 0x6000 + 8ULL * intid);
++  }
++  gSpiSavedCount = (used < ARMCPU_SPI_SLOTS) ? used : ARMCPU_SPI_SLOTS;
++  gDistCtlrSaved = read32 (gDist, 0);
++}
++
++static uint32_t restoreGic (uint32_t *kept, uint32_t *ctlrFound)
++{
++  if (gDist == 0) {
++    if (kept != nullptr) { *kept = 0; }
++    if (ctlrFound != nullptr) { *ctlrFound = 0; }
++    return 0;
++  }
++  uint32_t k = 0;
++  const uint32_t found = read32 (gDist, 0);
++  for (uint32_t slot = 0; slot < gSpiSavedCount; slot++) {
++    const uint32_t intid = gSpi[slot].id;
++    const uint32_t word = (intid / 32) * 4;
++    const uint32_t bit = 1U << (intid % 32);
++    const unsigned cfg = 0xc00 + (intid / 16) * 4;
++    const unsigned shift = (intid % 16) * 2 + 1;
++    const ArmCpuSpiState &saved = gSpiSaved[slot];
++    if (((read32 (gDist, 0x100 + word) & bit) ? 1 : 0) == saved.enabled &&
++        gicRead8 (gDist + 0x400 + intid) == saved.priority &&
++        ((read32 (gDist, cfg) >> shift) & 1U) == saved.edge &&
++        gicRead64 (gDist + 0x6000 + 8ULL * intid) == saved.router) {
++      k += 1;
++    }
++  }
++  write32 (gDist, 0, found & ~3U);
++  waitClear (gDist, 0, 1U << 31);
++  uint32_t rgCtl = (found & ~3U) | 16U;
++  if ((read32 (gDist, 0x00c) & (1U << 8)) != 0U) { rgCtl |= (1U << 8); }
++  write32 (gDist, 0, rgCtl);
++  waitClear (gDist, 0, 1U << 31);
++  const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
++  for (unsigned id = 32; id < interrupts && id < 1020; id += 32) {
++    write32 (gDist, 0x180 + id / 8, 0xffffffffU);
++  }
++  waitClear (gDist, 0, 1U << 31);
++  uint32_t enabled = 0;
++  for (uint32_t slot = 0; slot < gSpiSavedCount; slot++) {
++    const uint32_t intid = gSpi[slot].id;
++    const uint32_t word = (intid / 32) * 4;
++    const uint32_t bit = 1U << (intid % 32);
++    const unsigned cfg = 0xc00 + (intid / 16) * 4;
++    const unsigned shift = (intid % 16) * 2 + 1;
++    const ArmCpuSpiState &saved = gSpiSaved[slot];
++    write32 (gDist, 0x80 + word, (read32 (gDist, 0x80 + word) & ~bit) | (saved.group ? bit : 0U));
++    gicWrite8 (gDist + 0x400 + intid, saved.priority);
++    write32 (gDist, cfg, (read32 (gDist, cfg) & ~(1U << shift)) | (static_cast<uint32_t> (saved.edge) << shift));
++    gicWrite64 (gDist + 0x6000 + 8ULL * intid, saved.router);
++  }
++  __asm__ volatile ("dsb sy" ::: "memory");
++  for (uint32_t slot = 0; slot < gSpiSavedCount; slot++) {
++    if (!gSpiSaved[slot].enabled) { continue; }
++    const uint32_t intid = gSpi[slot].id;
++    write32 (gDist, 0x100 + (intid / 32) * 4, 1U << (intid % 32));
++    enabled++;
++  }
++  write32 (gDist, 0, gDistCtlrSaved);
++  waitClear (gDist, 0, 1U << 31);
++  if (kept != nullptr) { *kept = k; }
++  if (ctlrFound != nullptr) { *ctlrFound = found; }
++  return enabled;
++}
++
+ IOService *ArmCpu::probe (IOService *provider, SInt32 *score)
+ {
+   OSData *type = OSDynamicCast (OSData, provider->getProperty ("device_type"));
+@@ -264,7 +410,10 @@
+   uint32_t ctl = read32 (dist, 0);
+   write32 (dist, 0, ctl & ~3U);
+   if (!waitClear (dist, 0, 1U << 31)) { return false; }
+-  write32 (dist, 0, (ctl & ~3U) | 16U);
++  uint32_t nextCtl = (ctl & ~3U) | 16U;
++  /* GICv4.1 (e.g. X1E/X1P): match Linux by setting GICD_CTLR.nASSGIreq when TYPER2.nASSGIcap=1. */
++  if ((read32 (dist, 0x00c) & (1U << 8)) != 0U) { nextCtl |= (1U << 8); }
++  write32 (dist, 0, nextCtl);
+   if (!waitClear (dist, 0, 1U << 31)) { return false; }
+   unsigned interrupts = ((read32 (dist, 4) & 31) + 1) * 32;
+   for (unsigned id = 32; id < interrupts && id < 1020; id += 32) {
+@@ -404,6 +553,8 @@
+   kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
+   if (status != KERN_SUCCESS) { panic ("ArmCpu: CPU %u registration failed: %d", logicalId, status); }
+   setCPUNumber (info.log_id);
++  gBootCpu = this;
++  if (logicalId < ARMCPU_SMP_SLOTS) { gCpuByLogical[logicalId] = this; }
+   armcpu_registered = 1;
+   unsigned smp = 0;
+   PE_parse_boot_argn ("sheng-smp", &smp, sizeof (smp));
+@@ -454,6 +605,7 @@
+   kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
+   if (status != KERN_SUCCESS) { armcpu_smp_fail[logicalId] = 4; return false; }
+   setCPUNumber (info.log_id);
++  if (logicalId < ARMCPU_SMP_SLOTS) { gCpuByLogical[logicalId] = this; }
+   armcpu_smp_step[logicalId] = 2;
+   setCPUState (kIOCPUStateUninitalized);
+   registerService ();
+@@ -513,8 +665,8 @@
+ void ArmCpu::initCPU (bool boot)
+ {
+   if (secondary) {
+-    if (!boot) { panic ("ArmCpu: secondary resume is unsupported"); }
+-    armcpu_smp_step[logicalId] = 5;
++    /* 次核经 PSCI_CPU_OFF -> PSCI_CPU_ON(LowResetVectorBase) 冷唤醒时 boot == false，复用完整初始化流程 */
++    armcpu_smp_step[logicalId] = boot ? 5 : 15;
+     uint64_t mpidr;
+     __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
+     armcpu_smp_seen_mpidr[logicalId] = static_cast<uint32_t> (mpidr);
+@@ -526,17 +678,44 @@
+     if (gSpiIpi) { spiIpiConfigure (gDist, logicalId, affinity); }
+     // The shared IOCPUInterruptController blocks registrations until every core is enabled, so the secondary cores
+     // install their handler directly. ml_install_interrupt_handler() records it in the calling core's cpu_data.
+-    ml_install_interrupt_handler (this, static_cast<int> (logicalId), this, reinterpret_cast<IOInterruptHandler> (&ArmCpu::dispatch), nullptr);
++    if (boot) {
++      ml_install_interrupt_handler (this, static_cast<int> (logicalId), this, reinterpret_cast<IOInterruptHandler> (&ArmCpu::dispatch), nullptr);
++    }
+     enableCPUTimeBase (true);
+     setCPUState (kIOCPUStateRunning);
++    gSpiCpuAffinity[logicalId] = affinity & 0xff00ffffffULL;
++    __atomic_store_n (&gSpiCpuReady[logicalId], 1, __ATOMIC_RELEASE);
+     armcpu_smp_step[logicalId] = 7;
+-    armcpu_smp_running = armcpu_smp_running + 1;
++    if (boot) {
++      uint32_t runningNow = __atomic_add_fetch (&armcpu_smp_running, 1U, __ATOMIC_ACQ_REL);
++      (void)runningNow;
++    }
+     // XNU clears SIGPdisabled for a core the first time that core takes an IPI, and cpu_signal() silently skips a core until then; Apple's
+     // CPU driver provokes it with a self-IPI from initCPU (osfmk/kern/machine.c, processor_up).
+-    if (gSelfIpi) { signalCPU (this); }
++    if (gSelfIpi || gSpiIpi) { signalCPU (this); }
++    return;
++  }
++  if (!boot) {
++    if (__atomic_load_n (&gSysSuspendArmed, __ATOMIC_ACQUIRE) == 0) {
++      panic ("ArmCpu: secondary/resume CPU startup is unsupported");
++    }
++    x1e_pd_fb_step (6U, 0xFFFF2222U);
++    x1e_sys_suspend_entry = 0;
++    uint32_t kept = 0, ctlrFound = 0;
++    (void)restoreGic (&kept, &ctlrFound);
++    gLastGicKept = kept;
++    gLastGicCtlr = ctlrFound;
++    (void)wakeRedistributor (true);
++    enableGic ();
++    if (gSpiIpi) { spiIpiConfigure (gDist, logicalId, affinity); }
++    enableCPUTimeBase (true);
++    setCPUState (kIOCPUStateRunning);
++    gSpiCpuAffinity[logicalId] = affinity & 0xff00ffffffULL;
++    __atomic_store_n (&gSpiCpuReady[logicalId], 1, __ATOMIC_RELEASE);
++    if (gSelfIpi || gSpiIpi) { signalCPU (this); }
++    x1e_pd_fb_step (7U, 0xFF00FF44U);
+     return;
+   }
+-  if (!boot) { panic ("ArmCpu: secondary/resume CPU startup is unsupported"); }
+   if (skipGic) {
+     // Explicit A/B hardware diagnostic: do not touch GIC MMIO or enable an
+     // interrupt source. CPU registration still happens; the timer is left off.
+@@ -547,7 +726,7 @@
+   if (gSpiIpi) { spiIpiConfigure (gDist, logicalId, affinity); }
+   enableCPUTimeBase (true);
+   setCPUState (kIOCPUStateRunning);
+-  if (gSelfIpi) { signalCPU (this); }
++  if (gSelfIpi || gSpiIpi) { signalCPU (this); }
+ }
+ 
+ void ArmCpu::dispatch (void *target, void *, void *, int)
+@@ -567,19 +746,24 @@
+     if(diagnosePower && ++drained>128)panic("ArmCpu: IRQ drain exceeds 128 id=%llx timer=%llu IPI=%llu",id,armcpu_timer_interrupts,armcpu_ipi_interrupts);
+     if ((id & 0xffffff) == 27) {
+       armcpu_timer_interrupts = armcpu_timer_interrupts + 1;
+-      armcpu_core_timer[logicalId & 7] = armcpu_core_timer[logicalId & 7] + 1;
++      if (logicalId < ARMCPU_SMP_SLOTS) { armcpu_core_timer[logicalId] = armcpu_core_timer[logicalId] + 1; }
+       armcpu_irq_phase=2;
+       rtclock_intr (0);
+       armcpu_irq_phase=3;
+     } else if ((id & 0xffffff) == 0) {
+       armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
+-      armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
++      if (logicalId < ARMCPU_SMP_SLOTS) { armcpu_core_sgi[logicalId] = armcpu_core_sgi[logicalId] + 1; }
+       armcpu_irq_phase=4;
+       if (ipi_handler != nullptr) { ipi_handler (); }
+       armcpu_irq_phase=5;
+-    } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + 8) {
++    } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + ARMCPU_SMP_SLOTS) {
++      const uint32_t spiId = static_cast<uint32_t> (id & 0xffffff);
++      if (gDist != 0) {
++        write32 (gDist, 0x280 + (spiId / 32) * 4, 1U << (spiId % 32));
++        __asm__ volatile ("dsb sy" ::: "memory");
++      }
+       armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
+-      armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
++      if (logicalId < ARMCPU_SMP_SLOTS) { armcpu_core_sgi[logicalId] = armcpu_core_sgi[logicalId] + 1; }
+       armcpu_irq_phase = 4;
+       if (ipi_handler != nullptr) { ipi_handler (); }
+       armcpu_irq_phase = 5;
+@@ -617,7 +801,11 @@
+   uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) |
+                  ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
+   armcpu_ipi_sent = armcpu_ipi_sent + 1;
+-  if (gSpiIpi) { spiIpiSend (gDist, peer->logicalId & 7); return; }
++  if (gSpiIpi) {
++    if (peer->logicalId >= ARMCPU_SMP_SLOTS) { panic ("ArmCpu: unsupported SPI IPI logicalId"); }
++    spiIpiSend (gDist, peer->logicalId);
++    return;
++  }
+   __asm__ volatile ("dsb ishst; msr icc_sgi1r_el1, %0; isb" :: "r" (sgi) : "memory");
+ }
+ 
+@@ -731,6 +919,37 @@
+   armcpu_quiesce_calls=armcpu_quiesce_calls+1;
+   if(diagnosePower)panic("ArmCpu: unsupported quiesce requested before timer/GIC disable caller=%p halt=%u timer=%llu phase=%u",__builtin_return_address(0),armcpu_halt_calls,armcpu_timer_interrupts,armcpu_irq_phase);
+   enableCPUTimeBase (false);
++  if (secondary) {
++    /* 次核经 processor_sleep -> cpu_sleep 到达此处，关 Group1 CPU Interface 后走 ml_arm_sleep() -> PSCI_CPU_OFF 真断电下线 */
++    if (logicalId < 16) { extern volatile uint32_t x1e_off_stage[16]; x1e_off_stage[logicalId] = 4u; }
++    uint64_t value = 0;
++    __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (value) : "memory");
++    __atomic_store_n (&gSpiCpuReady[logicalId], 0, __ATOMIC_RELEASE);
++    setCPUState (kIOCPUStateStopped);
++    ml_arm_sleep ();
++  }
++  if (__atomic_load_n (&gSysSuspendArmed, __ATOMIC_ACQUIRE) != 0) {
++    /*
++     * 主核原生 PSCI_SYSTEM_SUSPEND：
++     * 1) 在关中断的最终离线态执行平台 quiesce（若本次深睡周期请求且尚未执行）；
++     * 2) 保持 ICC_IGRPEN1_EL1=1（DAIF.I 已屏蔽核内异常），确保无论 EL3 走真断电还是 retention/WFI，
++     *    QTMR 38 与 Lid PDC 756 都能正常唤醒主核；
++     * 3) 保存完整 GICD 并用 dc civac by VA 将全部冷启动必需结构刷至 PoC 物理内存，再由 ml_arm_sleep() 调用 EL3。
++     */
++    if (__atomic_exchange_n (&gSysSuspendRunQuiesce, 0U, __ATOMIC_ACQ_REL) != 0U) {
++      IOCPURunPlatformQuiesceActions ();
++    }
++    saveGic ();
++    cleanToMemory (LowResetVectorBase, 0x10000);
++    cleanToMemory (ResetHandlerData, 0x1000);
++    cleanToMemory (const_boot_args, 0x1000);
++    cleanToMemory (bootstrap_pagetables, 0x30000);
++    cleanToMemory (&cpu_ttep, sizeof (cpu_ttep));
++    x1e_sys_suspend_context = 0;
++    x1e_sys_suspend_entry = static_cast<uint64_t> (ml_static_vtop (reinterpret_cast<vm_offset_t> (LowResetVectorBase)));
++    setCPUState (kIOCPUStateStopped);
++    ml_arm_sleep ();
++  }
+   uint64_t value = 0;
+   __asm__ volatile ("msr icc_igrpen1_el1, %0; dsb sy; isb" :: "r" (value) : "memory");
+ }
+@@ -772,6 +991,10 @@
+   armcpu_smp_step[logicalId] = 4;
+   int64_t result = psciCall (hvc, 0xc4000003ULL, affinity & 0xff00ffffffULL, entry, 0);
+   armcpu_smp_psci_rc[logicalId] = static_cast<int32_t> (result);
++  if (result != 0) {
++    printf ("ArmCpu: PSCI CPU_ON failed for CPU %u (MPIDR 0x%llx): rc=%lld\n",
++            logicalId, static_cast<unsigned long long> (affinity & 0xff00ffffffULL), static_cast<long long> (result));
++  }
+   return result == 0 ? KERN_SUCCESS : KERN_FAILURE;
+ }
+ 
+@@ -821,3 +1044,87 @@
+   }
+   return 0;
+ }
++
++/* 导出给 osfmk/arm64/x1e_s2idle.c 的 XNU 12377 原生 CPU 上下线与主核系统深睡控制接口 */
++static volatile uint32_t gNativeSleepHeld = 0;
++
++extern "C" IOReturn armcpu_spi_set_enabled (uint32_t intid, bool enabled)
++{
++  if (gDist == 0 || intid < 32U || intid >= 1020U) { return kIOReturnBadArgument; }
++  const unsigned reg = (enabled ? 0x100U : 0x180U) + (intid / 32U) * 4U;
++  write32 (gDist, reg, 1U << (intid % 32U));
++  __asm__ volatile ("dsb sy" ::: "memory");
++  return kIOReturnSuccess;
++}
++
++extern "C" int armcpu_native_sleep_begin (void)
++{
++  if (gBootCpu == nullptr || gBootCpu->getMachProcessor () == nullptr) { return KERN_FAILURE; }
++  /* 首次进入前确保全部在线核心已从 STARTED_NOT_WAITED 晋升为 PROCESSOR_OFFLINE_RUNNING 并完成调度器初始化 */
++  for (unsigned id = 0; id < ARMCPU_SMP_SLOTS; id++) {
++    if (gCpuByLogical[id] != nullptr && gCpuByLogical[id]->getMachProcessor () != nullptr) {
++      processor_wait_for_start (gCpuByLogical[id]->getMachProcessor (), 0 /* PROCESSOR_FIRST_BOOT */);
++    }
++  }
++  if (!sched_is_cpu_init_completed ()) {
++    ml_cpu_init_completed ();
++  }
++  sched_override_available_cores_for_sleep ();
++  __atomic_store_n (&gNativeSleepHeld, 1U, __ATOMIC_RELEASE);
++  return KERN_SUCCESS;
++}
++
++extern "C" void armcpu_native_sleep_end (void)
++{
++  if (__atomic_exchange_n (&gNativeSleepHeld, 0U, __ATOMIC_ACQ_REL) != 0U) {
++    sched_restore_available_cores_after_sleep ();
++  }
++}
++
++extern "C" int armcpu_native_cpu_off (int logical_id)
++{
++  if (logical_id <= 0 || logical_id >= ARMCPU_SMP_SLOTS) { return KERN_INVALID_ARGUMENT; }
++  if (__atomic_load_n (&gNativeSleepHeld, __ATOMIC_ACQUIRE) == 0U) { return KERN_FAILURE; }
++  ArmCpu *cpu = gCpuByLogical[logical_id];
++  if (cpu == nullptr || cpu->getMachProcessor () == nullptr) { return KERN_FAILURE; }
++  ml_set_is_quiescing (TRUE);
++  processor_sleep (cpu->getMachProcessor ());
++  ml_set_is_quiescing (FALSE);
++  return KERN_SUCCESS;
++}
++
++extern "C" int armcpu_native_cpu_on (int logical_id)
++{
++  if (logical_id <= 0 || logical_id >= ARMCPU_SMP_SLOTS) { return KERN_INVALID_ARGUMENT; }
++  if (__atomic_load_n (&gNativeSleepHeld, __ATOMIC_ACQUIRE) == 0U) { return KERN_FAILURE; }
++  ArmCpu *cpu = gCpuByLogical[logical_id];
++  if (cpu == nullptr || cpu->getMachProcessor () == nullptr) { return KERN_FAILURE; }
++  processor_wake (cpu->getMachProcessor ());
++  processor_wait_for_start (cpu->getMachProcessor (), 2 /* PROCESSOR_WAKE_FROM_SLEEP */);
++  return KERN_SUCCESS;
++}
++
++extern "C" uint32_t armcpu_native_cpu_state (int logical_id)
++{
++  if (logical_id < 0 || logical_id >= ARMCPU_SMP_SLOTS || gCpuByLogical[logical_id] == nullptr) { return 0; }
++  return static_cast<uint32_t> (gCpuByLogical[logical_id]->getCPUState ());
++}
++
++extern "C" int armcpu_native_boot_sys_suspend (bool run_quiesce, uint32_t *out_gic_kept, uint32_t *out_gic_ctlr)
++{
++  if (gBootCpu == nullptr || gBootCpu->getMachProcessor () == nullptr) { return KERN_FAILURE; }
++  if (__atomic_load_n (&gNativeSleepHeld, __ATOMIC_ACQUIRE) == 0U) { return KERN_FAILURE; }
++  gLastGicKept = 0;
++  gLastGicCtlr = 0;
++  __atomic_store_n (&gSysSuspendRunQuiesce, run_quiesce ? 1U : 0U, __ATOMIC_RELEASE);
++  __atomic_store_n (&gSysSuspendArmed, 1U, __ATOMIC_RELEASE);
++  ml_set_is_quiescing (TRUE);
++  processor_sleep (gBootCpu->getMachProcessor ());
++  ml_set_is_quiescing (FALSE);
++  __atomic_store_n (&gSysSuspendArmed, 0U, __ATOMIC_RELEASE);
++  __atomic_store_n (&gSysSuspendRunQuiesce, 0U, __ATOMIC_RELEASE);
++  x1e_sys_suspend_entry = 0;
++  if (out_gic_kept != nullptr) { *out_gic_kept = gLastGicKept; }
++  if (out_gic_ctlr != nullptr) { *out_gic_ctlr = gLastGicCtlr; }
++  return KERN_SUCCESS;
++}

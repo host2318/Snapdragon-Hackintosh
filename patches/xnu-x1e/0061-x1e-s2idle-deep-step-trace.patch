@@ -1,0 +1,50 @@
+--- a/xnu/osfmk/arm64/x1e_s2idle.c
++++ b/xnu/osfmk/arm64/x1e_s2idle.c
+@@ -1186,10 +1186,18 @@
+ 		    n, can_wake_qtmr ? 1 : 0, want_lid_pdc ? 1 : 0, deep_max_s);
+ 		return X1E_WAKE_NONE;
+ 	}
++	printf("[x1e-pd-native] suspend %u begin (boot=%d max_cpu=%d)\n", n, boot, max_cpu);
++	if (x1e_klog_flush_fn != NULL) {
++		x1e_klog_flush_fn();
++	}
+ 	if (armcpu_native_sleep_begin() != 0) {
+ 		printf("[x1e-pd-native] suspend %u sleep_begin failed, fallback s2idle\n", n);
+ 		return X1E_WAKE_NONE;
+ 	}
++	printf("[x1e-pd-native] suspend %u sleep_begin ok\n", n);
++	if (x1e_klog_flush_fn != NULL) {
++		x1e_klog_flush_fn();
++	}
+ 	uint32_t off_mask = 0u;
+ 	bool off_ok = true;
+ 	for (int c = 0; c <= max_cpu && c < (int)X1E_PD_MAX_CPUS; c++) {
+@@ -1197,6 +1205,10 @@
+ 		    cpu_to_processor(c)->state == PROCESSOR_OFF_LINE) {
+ 			continue;
+ 		}
++		printf("[x1e-pd-native] suspend %u cpu%d off enter\n", n, c);
++		if (x1e_klog_flush_fn != NULL) {
++			x1e_klog_flush_fn();
++		}
+ 		if (armcpu_native_cpu_off(c) != 0) {
+ 			printf("[x1e-pd-native] suspend %u cpu%d off failed, fallback\n", n, c);
+ 			off_ok = false;
+@@ -1206,7 +1218,8 @@
+ 		cpu_data_t *tc = cpu_datap(c);
+ 		uint64_t mpidr = tc ? tc->cpu_phys_id : 0ULL;
+ 		int64_t aff = -1;
+-		for (uint32_t t = 0; t < 200000u; t++) {
++		const uint64_t aff_dl = x1e_cntvct() + (frq / 10u);
++		while (x1e_cntvct() < aff_dl) {
+ 			register uint64_t x0 __asm__("x0") = 0xC4000004ULL;
+ 			register uint64_t x1 __asm__("x1") = mpidr;
+ 			register uint64_t x2 __asm__("x2") = 0ULL;
+@@ -1219,6 +1232,7 @@
+ 			}
+ 			__builtin_arm_yield();
+ 		}
++		printf("[x1e-pd-native] suspend %u cpu%d off aff=%lld\n", n, c, (long long)aff);
+ 		if (aff != 1) {
+ 			printf("[x1e-pd-native] suspend %u cpu%d mpidr=%#llx aff=%lld != OFF, fallback\n",
+ 			    n, c, (unsigned long long)mpidr, (long long)aff);

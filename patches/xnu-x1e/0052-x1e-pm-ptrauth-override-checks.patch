@@ -1,0 +1,54 @@
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -507,12 +507,19 @@
+ 		assert(fDriverCallEntry);
+ 
+ 		// Check for powerChangeDone override.
++#if !__has_builtin(__builtin_load_member_function_pointer) && __has_feature(ptrauth_member_function_pointer_type_discrimination)
++		// Without Apple clang's __builtin_load_member_function_pointer, OSMemberFunctionCast
++		// returns the same virtual thunk for every receiver, clearing fPCDFunctionOverride
++		// and skipping IOPMrootDomain::powerChangeDone() (SLEEP_STATE hang).
++		fPCDFunctionOverride = true;
++#else
+ 		if (OSMemberFunctionCast(void (*)(void),
+ 		    getResourceService(), &IOService::powerChangeDone) !=
+ 		    OSMemberFunctionCast(void (*)(void),
+ 		    this, &IOService::powerChangeDone)) {
+ 			fPCDFunctionOverride = true;
+ 		}
++#endif
+ 
+ #if PM_VARS_SUPPORT
+ 		IOPMprot * prot = new IOPMprot;
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -10871,12 +10871,16 @@
+ 	unsigned int                     numWorkers;
+ 	unsigned int                     count;
+ 	int                              waitResult;
++#if !(!__has_builtin(__builtin_load_member_function_pointer) && __has_feature(ptrauth_member_function_pointer_type_discrimination))
+ 	void *                           baseFunc;
++#endif
+ 	bool                             ok;
+ 
+ 	DLOG("%s msgType = 0x%x\n", __FUNCTION__, messageType);
+ 
++#if !(!__has_builtin(__builtin_load_member_function_pointer) && __has_feature(ptrauth_member_function_pointer_type_discrimination))
+ 	baseFunc = OSMemberFunctionCast(void *, root, &IOService::systemWillShutdown);
++#endif
+ 
+ 	// Iterate the entire PM tree starting from root
+ 
+@@ -10928,10 +10932,12 @@
+ 				continue;
+ 			}
+ 
++#if !(!__has_builtin(__builtin_load_member_function_pointer) && __has_feature(ptrauth_member_function_pointer_type_discrimination))
+ 			if (baseFunc ==
+ 			    OSMemberFunctionCast(void *, node, &IOService::systemWillShutdown)) {
+ 				continue;
+ 			}
++#endif
+ 
+ 			depth = node->getDepth( gIOPowerPlane );
+ 			if (depth <= rootDepth) {

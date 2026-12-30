@@ -2220,6 +2220,31 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_slumber_stats,
                   x1eGpuSlumberStatsSysctl, "A",
                   "X1E G-2a: GMU Slumber statistics and live GX power state");
 
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_sleep_clk,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  const_cast<int32_t *>(&gX1EGpuSleepClkGate), (0 << 16) | 1,
+                  x1eGpuDcvsSysctl, "I",
+                  "X1E M3: gate GPU non-retained & DDR/MEMNOC clocks in system sleep (0=off, 1=on)");
+
+static int x1eGpuRsccStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr)
+        return EPERM;
+    char buf[192] = {};
+    x1eGmuFormatRsccStats(buf, sizeof(buf));
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_rscc_sleep,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  const_cast<int32_t *>(&gX1EGpuRsccSleep), (0 << 16) | 2,
+                  x1eGpuDcvsSysctl, "I",
+                  "X1E R2/R4.0: GPU RSCC/PDC sleep (0=off, 1=RSCC PDC_SLEEP, 2=+CX_GDSC HW_CTRL)");
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_rscc_stats,
+                  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  nullptr, 0,
+                  x1eGpuRsccStatsSysctl, "A",
+                  "X1E R2: GPU RSCC/PDC sleep stop/start telemetry");
+
 static int x1eGpuTlbBatchSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)arg1;
@@ -2334,6 +2359,9 @@ void x1eAdrenoServicePublish()
         sysctl_register_oid(&sysctl__debug_x1e_gpu_slumber);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_slumber_ms);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_slumber_stats);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_sleep_clk);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_rscc_sleep);
+        sysctl_register_oid(&sysctl__debug_x1e_gpu_rscc_stats);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_power_stats);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_perf_log);
         sysctl_register_oid(&sysctl__debug_x1e_gpu_tlb_batch);

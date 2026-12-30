@@ -1,0 +1,118 @@
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -157,6 +157,9 @@
+ extern volatile uint64_t x1e_sys_suspend_isr;
+ extern volatile uint64_t x1e_sys_suspend_hppir;
+ extern volatile uint32_t x1e_sys_suspend_psci_ss3;
++extern volatile uint32_t x1e_sys_suspend_dryrun;
++extern volatile uint32_t x1e_native_fb_bar_en;
++extern void x1e_pd_fb_step(uint32_t slot, uint32_t bgra);
+ 
+ #define X1E_GICD_ICPENDR (0x280u >> 2)
+ #ifndef X1E_PD_MAX_CPUS
+@@ -203,6 +206,10 @@
+ 	os_atomic_store(&x1e_sleep_pdc_mode, mode, release);
+ 	return 0;
+ }
++uint32_t x1e_sleep_get_dryrun(void) { return x1e_sys_suspend_dryrun; }
++int x1e_sleep_set_dryrun(uint32_t m) { x1e_sys_suspend_dryrun = m ? 1u : 0u; return 0; }
++uint32_t x1e_sleep_get_fb_bar(void) { return x1e_native_fb_bar_en; }
++int x1e_sleep_set_fb_bar(uint32_t m) { x1e_native_fb_bar_en = m ? 1u : 0u; return 0; }
+ uint32_t x1e_sleep_get_psci_ss3(void) { return x1e_sys_suspend_psci_ss3; }
+ int x1e_sleep_set_psci_ss3(uint32_t mode) {
+ 	if (mode > 2u) return 22;
+@@ -222,6 +229,11 @@
+ static struct x1e_aop_stats_snap x1e_aop_enter_snap;
+ static struct x1e_aop_stats_snap x1e_aop_wake_snap;
+ static bool x1e_rpmh_stale = false;
++uint32_t x1e_sleep_get_rpmh_mask(void) { return x1e_sleep_rpmh_mask; }
++int x1e_sleep_set_rpmh_mask(uint32_t m) {
++	x1e_sleep_rpmh_mask = m & ~(X1E_RPMH_MASK_XO_ARC | X1E_RPMH_MASK_LNOC_XO2);
++	return 0;
++}
+ 
+ static uint32_t
+ x1e_rsc_io_rd(void *ctx, uint32_t off)
+@@ -1224,12 +1236,14 @@
+ 		return X1E_WAKE_NONE;
+ 	}
+ 
+-	printf("[x1e-pd-native] suspend %u enter (off=%#x ss3_m=%u pdc_m=%u rpmh=%#x max_s=%u)\n",
+-	    n, off_mask, x1e_sys_suspend_psci_ss3, pdc_mode, x1e_sleep_rpmh_mask, deep_max_s);
++	printf("[x1e-pd-native] suspend %u enter (off=%#x ss3_m=%u pdc_m=%u rpmh=%#x max_s=%u dry=%u fb=%u)\n",
++	    n, off_mask, x1e_sys_suspend_psci_ss3, pdc_mode, x1e_sleep_rpmh_mask, deep_max_s,
++	    x1e_sys_suspend_dryrun, x1e_native_fb_bar_en);
+ 	if (x1e_klog_flush_fn != NULL) {
+ 		x1e_klog_flush_fn();
+ 	}
+ 
++	x1e_pd_fb_step(0u, 0xFFFFFFFFu);
+ 	x1e_s2idle_set_phase(3u);
+ 	bool quiesce_done = false;
+ 	if (quiesce != NULL) {
+@@ -1316,6 +1330,7 @@
+ 		slices++;
+ 
+ 		(void)armcpu_native_boot_sys_suspend(false, &last_gic_kept, &last_gic_ctlr);
++		x1e_pd_fb_step(8u, 0xFF2266FFu);
+ 
+ 		x1e_qtmr_disarm();
+ 		(void)armcpu_spi_set_enabled(X1E_QTMR_INTID_VIRT, false);
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -586,6 +586,55 @@
+     0, 0, sysctl_debug_x1e_sleep_psci_ss3, "I",
+     "X1E deep sleep SMC (0=PSCI_SYSTEM_SUSPEND 0xC400000E, 1=CPU_SUSPEND 0x4200C354, 2=0x0200C354)");
+ 
++extern uint32_t x1e_sleep_get_rpmh_mask(void);
++extern int      x1e_sleep_set_rpmh_mask(uint32_t mode);
++extern uint32_t x1e_sleep_get_dryrun(void);
++extern int      x1e_sleep_set_dryrun(uint32_t mode);
++extern uint32_t x1e_sleep_get_fb_bar(void);
++extern int      x1e_sleep_set_fb_bar(uint32_t mode);
++
++static int
++sysctl_debug_x1e_sleep_rpmh_mask SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int val = (int)x1e_sleep_get_rpmh_mask();
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err || !req->newptr) return err;
++	return x1e_sleep_set_rpmh_mask((uint32_t)val);
++}
++SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_rpmh_mask,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, sysctl_debug_x1e_sleep_rpmh_mask, "I",
++    "X1E RPMh sleep TCS mask (0x80/0x800 stripped)");
++
++static int
++sysctl_debug_x1e_sleep_dryrun SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int val = (int)x1e_sleep_get_dryrun();
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err || !req->newptr) return err;
++	return x1e_sleep_set_dryrun((uint32_t)val);
++}
++SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_dryrun,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, sysctl_debug_x1e_sleep_dryrun, "I",
++    "X1E deep sleep dryrun (1=skip PSCI SMC, call x1e_resume_in_place)");
++
++static int
++sysctl_debug_x1e_sleep_fb_bar SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int val = (int)x1e_sleep_get_fb_bar();
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err || !req->newptr) return err;
++	return x1e_sleep_set_fb_bar((uint32_t)val);
++}
++SYSCTL_PROC(_debug, OID_AUTO, x1e_sleep_fb_bar,
++    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, sysctl_debug_x1e_sleep_fb_bar, "I",
++    "X1E deep sleep 9-slot FB progress bar (0/1)");
++
+ extern int      x1e_cpu_idle_get_mode(void);
+ extern int      x1e_cpu_idle_set_mode(int new_mode);
+ extern uint32_t x1e_cpu_idle_get_min_us(void);

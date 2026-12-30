@@ -1,0 +1,121 @@
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -74,6 +74,9 @@
+ #define X1E_GICD_ICENABLER    (0x180u >> 2)
+ #define X1E_WIFI_MSI_INTID_FIRST 173u
+ #define X1E_WIFI_MSI_INTID_LAST  184u
++#define X1E_GICR_PHYS            0x17080000ULL
++#define X1E_GICR_SIZE            0x300000u
++#define X1E_GICR_STRIDE          0x40000u
+ 
+ #define X1E_TLMM_GPIO92_PHYS  0x0F15C000ULL /* Lid switch (active-low: 1=open, 0=closed) */
+ #define X1E_TLMM_GPIO67_PHYS  0x0F143000ULL /* Internal keyboard HID attention (active-low) */
+@@ -107,6 +110,7 @@
+ static volatile uint32_t *x1e_gwdt_refresh = NULL;
+ static volatile uint32_t *x1e_gwdt_ctrl = NULL;
+ static volatile uint32_t *x1e_gicd = NULL;
++static volatile uint8_t *x1e_gicr = NULL;
+ static uint32_t x1e_gicd_nregs = 0u;
+ static uint32_t x1e_sleep_wifi_msi_saved = 0u;
+ static uint32_t x1e_sleep_wifi_msi_masked = 0u;
+@@ -310,6 +314,7 @@
+ 	if (x1e_gicd != NULL) {
+ 		x1e_gicd_nregs = (x1e_gicd[X1E_GICD_TYPER] & 0x1Fu) + 1u;
+ 	}
++	x1e_gicr = (volatile uint8_t *)ml_io_map(X1E_GICR_PHYS, X1E_GICR_SIZE);
+ 
+ 	printf("[x1e-sleep] hw ready: lid(gpio92)=%d kbd(gpio67)=%d tpad(gpio3)=%d pon_apid=%d gwdt=%d gicd_words=%u\n",
+ 	    x1e_read_tlmm_io(x1e_gpio92), x1e_read_tlmm_io(x1e_gpio67),
+@@ -760,6 +765,15 @@
+ 	os_atomic_store(&x1e_frozen_ack, 0u, relaxed);
+ 	os_atomic_store(&x1e_park_entered, 0u, relaxed);
+ 	os_atomic_store(&x1e_park_mismatch, 0u, relaxed);
++	uint64_t irq0[MAX_CPUS] = { 0 }, ipi0[MAX_CPUS] = { 0 }, tmr0[MAX_CPUS] = { 0 };
++	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++		cpu_data_t *cdp0 = cpu_datap(cpu);
++		if (cdp0 != NULL) {
++			irq0[cpu] = cdp0->cpu_stat.irq_ex_cnt;
++			ipi0[cpu] = cdp0->cpu_stat.ipi_cnt;
++			tmr0[cpu] = cdp0->cpu_stat.timer_cnt;
++		}
++	}
+ 	const uint32_t gen = os_atomic_inc(&x1e_park_gen, release);
+ 	thread_wakeup((event_t)&x1e_park_gen);
+ 	x1e_park_signal_ast(want);
+@@ -836,26 +850,66 @@
+ 		}
+ 		x1e_sleep_aborts++;
+ 		x1e_sleep_last_reason_val = X1E_WAKE_ABORTED;
+-		printf("[x1e-sleep] suspend %u ABORTED: cpus=%#x (%s) want=%#x ready=%#x entered=%#x parked=%#x mismatch=%#x gen=%u idle=%d\n",
+-		    n, missing, abort_why, want, snap_ready, snap_entered, snap_parked, snap_mismatch, gen, x1e_cpu_idle_get_mode());
++		cpu_data_t *bcdp = cpu_datap(boot);
++		printf("[x1e-sleep] suspend %u ABORTED: cpus=%#x (%s) want=%#x ready=%#x entered=%#x parked=%#x mismatch=%#x gen=%u idle=%d gicd_ctlr=%#x boot(dirq=%llu dipi=%llu dtmr=%llu)\n",
++		    n, missing, abort_why, want, snap_ready, snap_entered, snap_parked, snap_mismatch, gen,
++		    x1e_cpu_idle_get_mode(), x1e_gicd ? x1e_gicd[0] : 0u,
++		    bcdp ? (bcdp->cpu_stat.irq_ex_cnt - irq0[boot]) : 0ULL,
++		    bcdp ? (bcdp->cpu_stat.ipi_cnt - ipi0[boot]) : 0ULL,
++		    bcdp ? (bcdp->cpu_stat.timer_cnt - tmr0[boot]) : 0ULL);
++		int dumped_ok = 0;
+ 		for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+-			if ((missing & (1u << cpu)) == 0u) {
++			if ((want & (1u << cpu)) == 0u) {
++				continue;
++			}
++			const bool is_miss = ((missing & (1u << cpu)) != 0u);
++			if (!is_miss && dumped_ok >= 1) {
+ 				continue;
+ 			}
++			if (!is_miss) {
++				dumped_ok++;
++			}
+ 			processor_t pr = cpu_to_processor(cpu);
+ 			cpu_data_t *cdp = cpu_datap(cpu);
+ 			thread_t pt = x1e_park_threads[cpu];
+-			printf("[x1e-sleep]   miss cpu=%d pstate=%d cflags=%#x csig=%#x tstate=%#x bcpu=%d lcpu=%d seen=%u sigrc=%d act=%p\n",
+-			    cpu,
++			uint32_t g_igrp = 0u, g_isen = 0u, g_ispend = 0u, g_waker = 0u, g_prio = 0u, g_ok = 0u;
++			const uint32_t aff = cdp ? cdp->cpu_phys_id : 0u;
++			const uint32_t target = (aff & 0xffffffu) | ((aff >> 8) & 0xff000000u);
++			if (x1e_gicr != NULL && cdp != NULL) {
++				for (uint32_t off = 0; off + 0x20000u <= X1E_GICR_SIZE; off += X1E_GICR_STRIDE) {
++					const uint64_t typer = *(volatile uint64_t *)(x1e_gicr + off + 8u);
++					if ((uint32_t)(typer >> 32) == target) {
++						volatile uint8_t *rd = x1e_gicr + off;
++						volatile uint8_t *sg = rd + 0x10000u;
++						g_waker = *(volatile uint32_t *)(rd + 0x14u);
++						g_igrp = *(volatile uint32_t *)(sg + 0x80u);
++						g_isen = *(volatile uint32_t *)(sg + 0x100u);
++						g_ispend = *(volatile uint32_t *)(sg + 0x200u);
++						g_prio = *(volatile uint32_t *)(sg + 0x400u);
++						g_ok = 1u;
++						break;
++					}
++					if ((typer & 16u) != 0u) {
++						break;
++					}
++				}
++			}
++			printf("[x1e-sleep]   %s cpu=%d aff=%#x ps=%d csig=%#x ast=%#x ts=%#x pri=%d rq=%d/%d prq=%d/%d idl=%d seen=%u dirq=%llu dipi=%llu dtmr=%llu g=%u(%#x/%#x/%#x/%#x/%#x)\n",
++			    is_miss ? "miss" : "ctrl", cpu, aff,
+ 			    pr ? (int)pr->state : -1,
+-			    cdp ? (unsigned)os_atomic_load(&cdp->cpu_flags, relaxed) : 0u,
+ 			    cdp ? (unsigned)cdp->cpu_signal : 0u,
++			    cdp ? (unsigned)cdp->cpu_pending_ast : 0u,
+ 			    pt ? (unsigned)pt->state : 0u,
+-			    (pt && pt->bound_processor) ? pt->bound_processor->cpu_id : -1,
+-			    (pt && pt->last_processor) ? pt->last_processor->cpu_id : -1,
++			    pr ? pr->current_pri : -1,
++			    pr ? pr->runq.count : -1, pr ? pr->runq.highq : -1,
++			    (pr && pr->processor_set) ? pr->processor_set->pset_runq.count : -1,
++			    (pr && pr->processor_set) ? pr->processor_set->pset_runq.highq : -1,
++			    (pr && cdp && cdp->cpu_active_thread == pr->idle_thread) ? 1 : 0,
+ 			    os_atomic_load(&x1e_park_seen[cpu], relaxed),
+-			    x1e_park_sig_rc[cpu],
+-			    cdp ? (void *)cdp->cpu_active_thread : NULL);
++			    cdp ? (cdp->cpu_stat.irq_ex_cnt - irq0[cpu]) : 0ULL,
++			    cdp ? (cdp->cpu_stat.ipi_cnt - ipi0[cpu]) : 0ULL,
++			    cdp ? (cdp->cpu_stat.timer_cnt - tmr0[cpu]) : 0ULL,
++			    g_ok, g_waker, g_igrp, g_isen, g_ispend, g_prio);
+ 		}
+ 		x1e_gwdt_disarm_restore();
+ 		printf("[x1e-sleep] GWDT disarmed on abort (wcs=%#x wor=%#x)\n",

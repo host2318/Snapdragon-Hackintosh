@@ -1,0 +1,49 @@
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -110,6 +110,7 @@
+ static uint32_t x1e_gicd_nregs = 0u;
+ static uint32_t x1e_sleep_wifi_msi_saved = 0u;
+ static uint32_t x1e_sleep_wifi_msi_masked = 0u;
++extern void (* volatile x1e_klog_flush_fn)(void);
+ 
+ static thread_t x1e_park_threads[MAX_CPUS];
+ static uint32_t x1e_park_want = 0u;
+@@ -789,16 +793,27 @@
+ 	}
+ 
+ 	const uint64_t ctl = __builtin_arm_rsr64("CNTV_CTL_EL0");
++	const uint64_t cval = __builtin_arm_rsr64("CNTV_CVAL_EL0");
+ 	const uint64_t abs0 = mach_absolute_time();
+ 	const uint64_t cnt0 = x1e_cntvct();
++	if (x1e_klog_flush_fn != NULL) {
++		x1e_klog_flush_fn();
++	}
+ 
+ 	/* 3. Low-power poll loop on boot CPU */
+ 	bool ipi = false;
+ 	int reason = x1e_s2idle_loop(cnt0, lid_base, kbd_base, tpad_base, &ipi);
+ 	const uint64_t cnt1 = x1e_cntvct();
+ 	x1e_wifi_msi_restore();
++	printf("[x1e-sleep] suspend %u loop exited reason=%s(%d) irq=%u ms=%llu polls=%llu\n",
++	    n, x1e_s2idle_reason_name(reason), reason, x1e_sleep_last_irq,
++	    ((cnt1 - cnt0) * 1000ULL) / frq, x1e_sleep_last_polls);
++	if (x1e_klog_flush_fn != NULL) {
++		x1e_klog_flush_fn();
++	}
+ 
+ 	/* 4. Rewind mach_absolute_time() so sleep is not billed as active uptime */
++	__builtin_arm_wsr64("CNTV_CVAL_EL0", cval);
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
+ 	__builtin_arm_isb(ISB_SY);
+ 	x1e_slept_abs = mach_absolute_time() - abs0;
+@@ -816,6 +831,10 @@
+ 	if (active != NULL) {
+ 		active();
+ 	}
++	printf("[x1e-sleep] suspend %u active() done, releasing %#x\n", n, want);
++	if (x1e_klog_flush_fn != NULL) {
++		x1e_klog_flush_fn();
++	}
+ 
+ 	/* 5. Release parked secondary CPUs */
+ 	x1e_park_frozen = 0u;

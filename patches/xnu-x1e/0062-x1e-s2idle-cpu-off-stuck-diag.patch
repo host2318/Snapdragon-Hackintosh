@@ -1,0 +1,134 @@
+--- a/xnu/osfmk/arm64/x1e_s2idle.c
++++ b/xnu/osfmk/arm64/x1e_s2idle.c
+@@ -161,6 +161,52 @@
+ extern volatile uint32_t x1e_native_fb_bar_en;
+ extern void x1e_pd_fb_step(uint32_t slot, uint32_t bgra);
+ 
++volatile uint32_t x1e_off_stage[16] = { 0 };
++extern volatile uint32_t armcpu_core_timer[];
++extern volatile uint32_t armcpu_core_sgi[];
++static thread_call_t x1e_off_wd_call = NULL;
++static volatile int x1e_off_wd_cpu = -1;
++static volatile uint32_t x1e_off_wd_cnt = 0u;
++static void x1e_off_wd_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused) {
++	int c = x1e_off_wd_cpu;
++	if (c < 0 || c >= 16) return;
++	uint32_t cnt = ++x1e_off_wd_cnt;
++	processor_t pr = cpu_to_processor(c);
++	cpu_data_t *tc = cpu_datap(c);
++	uint64_t mpidr = tc ? tc->cpu_phys_id : 0ULL;
++	uint32_t id = 1008u + (uint32_t)c;
++	uint32_t word = (id / 32u) * 4u;
++	uint32_t bit = 1u << (id % 32u);
++	uint32_t isen = x1e_gicd ? (x1e_gicd[(0x100u + word) >> 2] & bit) : 0u;
++	uint32_t ispend = x1e_gicd ? (x1e_gicd[(0x200u + word) >> 2] & bit) : 0u;
++	uint32_t iact = x1e_gicd ? (x1e_gicd[(0x300u + word) >> 2] & bit) : 0u;
++	uint64_t router = x1e_gicd ? *(const volatile uint64_t *)((uintptr_t)x1e_gicd + 0x6000u + 8ULL * id) : 0ULL;
++	register uint64_t x0 __asm__("x0") = 0xC4000004ULL;
++	register uint64_t x1 __asm__("x1") = mpidr;
++	register uint64_t x2 __asm__("x2") = 0ULL;
++	__asm__ volatile ("smc #0" : "+r"(x0) : "r"(x1), "r"(x2)
++	    : "x3","x4","x5","x6","x7","x8","x9","x10","x11","x12","x13","x14","x15","x16","x17","memory");
++	int64_t aff = (int64_t)(int32_t)(uint32_t)x0;
++	printf("[x1e-pd-dbg] cpu%d STUCK#%u stage=%u st=%d off_st=%d inshut=%d flg=%#x sig=%#x ast=%#x tmr=%u sgi=%u irq=%llu spi=%u(en=%d pnd=%d act=%d rt=%#llx) aff=%lld\n",
++	    c, cnt, x1e_off_stage[c],
++	    pr ? (int)pr->state : -1,
++	    pr ? (int)pr->processor_offline_state : -1,
++	    pr ? (pr->processor_inshutdown ? 1 : 0) : -1,
++	    tc ? (unsigned)os_atomic_load(&tc->cpu_flags, relaxed) : 0u,
++	    tc ? (unsigned)tc->cpu_signal : 0u,
++	    tc ? (unsigned)tc->cpu_pending_ast : 0u,
++	    armcpu_core_timer[c], armcpu_core_sgi[c],
++	    tc ? (unsigned long long)tc->cpu_stat.irq_ex_cnt : 0ULL,
++	    id, isen ? 1 : 0, ispend ? 1 : 0, iact ? 1 : 0,
++	    (unsigned long long)router, (long long)aff);
++	if (x1e_klog_flush_fn != NULL) x1e_klog_flush_fn();
++	if (cnt < 3u) {
++		uint64_t dl = 0;
++		clock_interval_to_deadline(3, NSEC_PER_SEC, &dl);
++		thread_call_enter_delayed(x1e_off_wd_call, dl);
++	}
++}
++
+ #define X1E_GICD_ICPENDR (0x280u >> 2)
+ #ifndef X1E_PD_MAX_CPUS
+ #define X1E_PD_MAX_CPUS 16u
+@@ -1209,7 +1255,23 @@
+ 		if (x1e_klog_flush_fn != NULL) {
+ 			x1e_klog_flush_fn();
+ 		}
+-		if (armcpu_native_cpu_off(c) != 0) {
++		x1e_off_stage[c] = 0u;
++		if (x1e_off_wd_call == NULL) {
++			x1e_off_wd_call = thread_call_allocate_with_options(x1e_off_wd_tick, NULL, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
++		}
++		x1e_off_wd_cpu = c;
++		x1e_off_wd_cnt = 0u;
++		if (x1e_off_wd_call != NULL) {
++			uint64_t wdl = 0;
++			clock_interval_to_deadline(3, NSEC_PER_SEC, &wdl);
++			thread_call_enter_delayed(x1e_off_wd_call, wdl);
++		}
++		int off_rc = armcpu_native_cpu_off(c);
++		x1e_off_wd_cpu = -1;
++		if (x1e_off_wd_call != NULL) {
++			thread_call_cancel_wait(x1e_off_wd_call);
++		}
++		if (off_rc != 0) {
+ 			printf("[x1e-pd-native] suspend %u cpu%d off failed, fallback\n", n, c);
+ 			off_ok = false;
+ 			break;
+--- a/xnu/osfmk/kern/machine.c
++++ b/xnu/osfmk/kern/machine.c
+@@ -301,6 +301,12 @@
+ 		hibernate_vm_unlock();
+ #endif
+ 	} else {
++#if defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++		if (processor->cpu_id >= 0 && processor->cpu_id < 16) {
++			extern volatile uint32_t x1e_off_stage[16];
++			x1e_off_stage[processor->cpu_id] = 1u;
++		}
++#endif
+ 		/*
+ 		 * Get onto the processor to shut down.
+ 		 * The scheduler picks this thread naturally according to its
+@@ -317,6 +323,12 @@
+ 		assert(processor == current_processor());
+ 		assert(processor->processor_inshutdown);
+ 
++#if defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++		if (processor->cpu_id >= 0 && processor->cpu_id < 16) {
++			extern volatile uint32_t x1e_off_stage[16];
++			x1e_off_stage[processor->cpu_id] = 2u;
++		}
++#endif
+ 		thread_bind(prev);
+ 		/* interrupts still disabled */
+ 	}
+@@ -412,6 +424,12 @@
+ 		assert(processor_avail_count == 1);
+ 	}
+ 
++#if defined(__arm64__) && defined(ARM64_BOARD_CONFIG_BCM2837)
++	if (processor->cpu_id >= 0 && processor->cpu_id < 16) {
++		extern volatile uint32_t x1e_off_stage[16];
++		x1e_off_stage[processor->cpu_id] = 3u;
++	}
++#endif
+ 	KDBG(MACHDBG_CODE(DBG_MACH_SCHED, MACH_PROCESSOR_SHUTDOWN) | DBG_FUNC_START, processor->cpu_id);
+ 
+ 	bool enforce_quiesce_safety = gEnforcePlatformActionSafety;
+--- a/xnu/osfmk/arm64/cpu.c
++++ b/xnu/osfmk/arm64/cpu.c
+@@ -2217,6 +2217,10 @@
+ 		 * 后续由 processor_wake() -> ArmCpu::startCPU() -> PSCI_CPU_ON(LowResetVectorBase) 冷拉回。
+ 		 */
+ 		{
++			if (cpu_data_ptr->cpu_number >= 0 && cpu_data_ptr->cpu_number < 16) {
++				extern volatile uint32_t x1e_off_stage[16];
++				x1e_off_stage[cpu_data_ptr->cpu_number] = 5u;
++			}
+ 			x1e_civac_range(cpu_data_ptr, sizeof(cpu_data_t));
+ 			CleanPoC_Dcache();
+ 			register uint64_t x0 __asm__("x0") = 0x84000002ULL;

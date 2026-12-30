@@ -1,0 +1,10 @@
+--- a/xnu/osfmk/arm64/x1e_s2idle.c
++++ b/xnu/osfmk/arm64/x1e_s2idle.c
+@@ -1444,6 +1444,7 @@
+ 	if (x1e_klog_flush_fn != NULL) {
+ 		x1e_klog_flush_fn();
+ 	}
++	x1e_gwdt_start_wake_escort();
+ 	return reason;
+ }
+ 

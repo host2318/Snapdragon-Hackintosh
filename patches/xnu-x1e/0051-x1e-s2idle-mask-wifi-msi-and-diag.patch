@@ -1,0 +1,184 @@
+--- a/osfmk/arm64/x1e_s2idle.c
++++ b/osfmk/arm64/x1e_s2idle.c
+@@ -66,6 +66,15 @@
+ #define X1E_INTID_VTIMER      27u
+ #define X1E_INTID_SPI_IPI     1008u
+ 
++/* GICv3 distributor: mask Wi-Fi PCIe4 MSI/INTx lines (INTID 173..184) while suspended. */
++#define X1E_GICD_PHYS         0x17000000ULL
++#define X1E_GICD_SIZE         0x10000u
++#define X1E_GICD_TYPER        (0x004u >> 2)
++#define X1E_GICD_ISENABLER    (0x100u >> 2)
++#define X1E_GICD_ICENABLER    (0x180u >> 2)
++#define X1E_WIFI_MSI_INTID_FIRST 173u
++#define X1E_WIFI_MSI_INTID_LAST  184u
++
+ #define X1E_TLMM_GPIO92_PHYS  0x0F15C000ULL /* Lid switch (active-low: 1=open, 0=closed) */
+ #define X1E_TLMM_GPIO67_PHYS  0x0F143000ULL /* Internal keyboard HID attention (active-low) */
+ #define X1E_TLMM_GPIO3_PHYS   0x0F103000ULL /* Internal trackpad HID attention (active-low) */
+@@ -81,7 +90,7 @@
+ #define X1E_GWDT_REFRESH_PHYS 0x1C850000ULL /* write 1 to reload */
+ 
+ static volatile int x1e_sleep_on = 0;
+-static uint32_t x1e_sleep_poll_ms = 50u;
++static uint32_t x1e_sleep_poll_ms = 200u;
+ static volatile uint32_t x1e_sleep_max_s = 0u;
+ static uint32_t x1e_sleep_kbd_wake = 1u;
+ static uint32_t x1e_sleep_wdt_en = 1u;
+@@ -97,6 +106,10 @@
+ static int x1e_pon_apid = -1;
+ static volatile uint32_t *x1e_gwdt_refresh = NULL;
+ static volatile uint32_t *x1e_gwdt_ctrl = NULL;
++static volatile uint32_t *x1e_gicd = NULL;
++static uint32_t x1e_gicd_nregs = 0u;
++static uint32_t x1e_sleep_wifi_msi_saved = 0u;
++static uint32_t x1e_sleep_wifi_msi_masked = 0u;
+ 
+ static thread_t x1e_park_threads[MAX_CPUS];
+ static uint32_t x1e_park_want = 0u;
+@@ -286,10 +299,15 @@
+ 	x1e_gwdt_refresh = (volatile uint32_t *)ml_io_map(X1E_GWDT_REFRESH_PHYS, 0x1000u);
+ 	x1e_gwdt_ctrl    = (volatile uint32_t *)ml_io_map(X1E_GWDT_CTRL_PHYS, 0x1000u);
+ 
+-	printf("[x1e-sleep] hw ready: lid(gpio92)=%d kbd(gpio67)=%d tpad(gpio3)=%d pon_apid=%d gwdt=%d\n",
++	x1e_gicd = (volatile uint32_t *)ml_io_map(X1E_GICD_PHYS, X1E_GICD_SIZE);
++	if (x1e_gicd != NULL) {
++		x1e_gicd_nregs = (x1e_gicd[X1E_GICD_TYPER] & 0x1Fu) + 1u;
++	}
++
++	printf("[x1e-sleep] hw ready: lid(gpio92)=%d kbd(gpio67)=%d tpad(gpio3)=%d pon_apid=%d gwdt=%d gicd_words=%u\n",
+ 	    x1e_read_tlmm_io(x1e_gpio92), x1e_read_tlmm_io(x1e_gpio67),
+ 	    x1e_read_tlmm_io(x1e_gpio3), x1e_pon_apid,
+-	    (x1e_gwdt_refresh && x1e_gwdt_ctrl) ? 1 : 0);
++	    (x1e_gwdt_refresh && x1e_gwdt_ctrl) ? 1 : 0, x1e_gicd_nregs);
+ }
+ 
+ /* ---- ARM SBSA GWDT suspend/resume guard ---- */
+@@ -513,6 +531,43 @@
+ 	}
+ }
+ 
++/* ---- Wi-Fi PCIe4 MSI sleep guard ---- */
++static void
++x1e_wifi_msi_mask(void)
++{
++	x1e_sleep_wifi_msi_masked = 0u;
++	if (x1e_gicd == NULL || x1e_gicd_nregs * 32u <= X1E_WIFI_MSI_INTID_LAST) {
++		return;
++	}
++	const uint32_t word = X1E_WIFI_MSI_INTID_FIRST / 32u;
++	uint32_t mask = 0u;
++	for (uint32_t id = X1E_WIFI_MSI_INTID_FIRST; id <= X1E_WIFI_MSI_INTID_LAST; id++) {
++		mask |= 1u << (id % 32u);
++	}
++	const uint32_t clr = x1e_gicd[X1E_GICD_ISENABLER + word] & mask;
++	if (clr == 0u) {
++		return;
++	}
++	x1e_gicd[X1E_GICD_ICENABLER + word] = clr;
++	__builtin_arm_dsb(DSB_SY);
++	__builtin_arm_isb(ISB_SY);
++	x1e_sleep_wifi_msi_saved = clr;
++	x1e_sleep_wifi_msi_masked = 1u;
++}
++
++static void
++x1e_wifi_msi_restore(void)
++{
++	if (x1e_sleep_wifi_msi_masked == 0u || x1e_gicd == NULL) {
++		x1e_sleep_wifi_msi_masked = 0u;
++		return;
++	}
++	x1e_gicd[X1E_GICD_ISENABLER + (X1E_WIFI_MSI_INTID_FIRST / 32u)] = x1e_sleep_wifi_msi_saved;
++	__builtin_arm_dsb(DSB_SY);
++	__builtin_arm_isb(ISB_SY);
++	x1e_sleep_wifi_msi_masked = 0u;
++}
++
+ /* ---- Boot CPU S2Idle loop & wake detection ---- */
+ 
+ static inline void
+@@ -723,6 +778,12 @@
+ 		return X1E_WAKE_ABORTED;
+ 	}
+ 
++	x1e_wifi_msi_mask();
++	if (x1e_sleep_wifi_msi_masked) {
++		printf("[x1e-sleep] suspend %u masking Wi-Fi PCIe4 MSI INTID %u..%u (en=%#x)\n",
++		    n, X1E_WIFI_MSI_INTID_FIRST, X1E_WIFI_MSI_INTID_LAST, x1e_sleep_wifi_msi_saved);
++	}
++
+ 	if (quiesce != NULL) {
+ 		quiesce();
+ 	}
+@@ -735,6 +796,7 @@
+ 	bool ipi = false;
+ 	int reason = x1e_s2idle_loop(cnt0, lid_base, kbd_base, tpad_base, &ipi);
+ 	const uint64_t cnt1 = x1e_cntvct();
++	x1e_wifi_msi_restore();
+ 
+ 	/* 4. Rewind mach_absolute_time() so sleep is not billed as active uptime */
+ 	__builtin_arm_wsr64("CNTV_CTL_EL0", ctl);
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -3052,6 +3052,12 @@
+ void
+ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+ {
++#if defined(__arm64__) && defined(BCM2837)
++	if (x1e_sleep_enabled() && (previousPowerState != getPowerState() || getPowerState() != ON_STATE)) {
++		printf("[x1e-sleep] PMRD powerChangeDone prev=%lu cur=%lu\n",
++		    previousPowerState, (unsigned long)getPowerState());
++	}
++#endif
+ #if !__i386__ && !__x86_64__
+ 	uint64_t    timeSinceReset = 0;
+ #endif
+@@ -3401,6 +3407,7 @@
+ 
+ #if defined(__arm64__) && defined(BCM2837)
+ 		if (x1e_sleep_enabled()) {
++			printf("[x1e-sleep] PMRD powerChangeDone wake (prev=%lu)\n", previousPowerState);
+ 			const int x1e_reason = x1e_s2idle_last_reason();
+ 			const char *x1e_reason_str = x1e_s2idle_reason_name(x1e_reason);
+ 			char x1e_wake_name[48];
+@@ -4535,6 +4542,12 @@
+ IOPMrootDomain::willNotifyPowerChildren( IOPMPowerStateIndex newPowerState )
+ {
+ 	if (SLEEP_STATE == newPowerState) {
++#if defined(__arm64__) && defined(BCM2837)
++		if (x1e_sleep_enabled()) {
++			printf("[x1e-sleep] PMRD willNotifyPowerChildren(SLEEP_STATE) reason=%u lidClosed=%d\n",
++			    (unsigned)lastSleepReason, clamshellClosed ? 1 : 0);
++		}
++#endif
+ 		notifierThread = current_thread();
+ 
+ #if HIBERNATION
+@@ -9268,6 +9281,12 @@
+ 
+ 	case kStimulusDemandSystemSleep:
+ 		DLOG("evaluatePolicy( %d, 0x%x )\n", stimulus, arg);
++#if defined(__arm64__) && defined(BCM2837)
++		if (arg == kIOPMSleepReasonClamshell && x1e_sleep_enabled() && !clamshellClosed) {
++			printf("[x1e-sleep] skip stale clamshell sleep (lid reopened)\n");
++			break;
++		}
++#endif
+ 		displayIdleForDemandSleep = true;
+ 		if (wrangler && wranglerIdleSettings) {
+ 			// Request wrangler idle only when demand sleep is triggered
+--- a/iokit/Kernel/IOCPU.cpp
++++ b/iokit/Kernel/IOCPU.cpp
+@@ -311,9 +311,11 @@
+ 
+ #if defined(__arm64__) && defined(BCM2837)
+ 	if (x1e_sleep_enabled()) {
++		printf("[x1e-sleep] IOCPUSleepKernel routing to x1e_sleep_kernel\n");
+ 		x1e_sleep_kernel(rootDomain);
+ 		return;
+ 	}
++	printf("[x1e-sleep] IOCPUSleepKernel skipped (x1e_sleep_enabled=0)\n");
+ #endif
+ 
+ 	printf("IOCPUSleepKernel enter\n");
