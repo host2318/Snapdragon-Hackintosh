@@ -5764,11 +5764,33 @@ static bool gX1ELidSysctlRegistered = false;
 static int x1eReadLidOpenRaw()
 {
     if (!gX1ELidReg) {
+        // Match Linux hall-int-n-state: configure GPIO71 (0x0F147000) bias-pull-up (0x1c3)
+        // and GPIO92 (0x0F15C000) input/bias-disable (0x0) if UEFI left them unconfigured.
+        if (IODeviceMemory *mp = IODeviceMemory::withRange(0x0F147000ULL, 0x1000ULL)) {
+            if (IOMemoryMap *mpm = mp->map(kIOMapAnywhere | kIOMapInhibitCache)) {
+                volatile uint32_t *r71 = reinterpret_cast<volatile uint32_t *>(mpm->getVirtualAddress());
+                const uint32_t old71 = r71[0];
+                if (old71 != 0x1c3u) {
+                    r71[0] = 0x1c3u;
+                    __asm__ volatile("dsb sy" ::: "memory");
+                }
+                IOLog("[x1e-sleep] GPIO71 lid-pull cfg %#x -> %#x io=%#x\n", old71, r71[0], r71[1]);
+                mpm->release();
+            }
+            mp->release();
+        }
         if (IODeviceMemory *m = IODeviceMemory::withRange(kX1ELidGpioPhys, 0x1000ULL)) {
             gX1ELidMap = m->map(kIOMapAnywhere | kIOMapInhibitCache);
             m->release();
-            if (gX1ELidMap)
+            if (gX1ELidMap) {
                 gX1ELidReg = reinterpret_cast<volatile uint32_t *>(gX1ELidMap->getVirtualAddress());
+                const uint32_t old92 = gX1ELidReg[0];
+                if (old92 != 0u) {
+                    gX1ELidReg[0] = 0u;
+                    __asm__ volatile("dsb sy" ::: "memory");
+                }
+                IOLog("[x1e-sleep] GPIO92 lid-in cfg %#x -> %#x io=%#x\n", old92, gX1ELidReg[0], gX1ELidReg[1]);
+            }
         }
     }
     if (!gX1ELidReg)
