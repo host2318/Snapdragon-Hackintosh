@@ -32,7 +32,7 @@ static inline bool decodeX1eGpuSpeedBin(uint32_t wordAt0x118,
     if (bin <= 1u) {
         maxOpp = 13u; // 1500 MHz (bin 0 / 1)
     } else if (bin == 2u) {
-        maxOpp = 11u; // 1250 MHz (bin 2, e.g. X1E-78-100)
+        maxOpp = 11u; // 1250 MHz (GPU speed bin 2)
     } else if (bin == 3u) {
         maxOpp = 9u;  // 1100 MHz (bin 3)
     } else {

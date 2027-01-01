@@ -5,8 +5,8 @@
 <h1 align="center">Snapdragon Hackintosh</h1>
 
 <p align="center">
-  <b>macOS 27 booting straight from UEFI on a Snapdragon X Elite laptop</b><br>
-  Lenovo Yoga Slim 7x · X1E-78-100 · 12-core Oryon · Adreno X1-85 · macOS 27.3 (26C60)
+  <b>macOS 27 booting straight from UEFI on a Snapdragon X laptop</b><br>
+  Lenovo Yoga Air 14s Q8X9 (Yoga Slim 7x) · Snapdragon X Plus X1P-64-100 · 10-core Oryon · Adreno X1-85 · macOS 27.3 (26C60)
 </p>
 
 <p align="center">
@@ -29,7 +29,7 @@
 
 ## What is it
 
-Snapdragon Hackintosh runs macOS 27 **directly on a Snapdragon X Elite laptop**, with no virtual machine and no Linux host. The boot chain is:
+Snapdragon Hackintosh runs macOS 27 **directly on a Snapdragon X laptop (X1P-64-100)**, with no virtual machine and no Linux host. The boot chain is:
 
 ```
 Stock Insyde UEFI → UniXNU boot menu → DarwinBoot → XNU (EL1, Gunyah at EL2) + native drivers
@@ -74,7 +74,7 @@ Smoothness: dragging a frosted-glass window over the Safari start page averages 
 | iPhone Mirroring / Sidecar / Handoff | ⏳ | Not yet verified |
 | App Store iOS / iPadOS apps | ⏳ | Community reports download/install succeed, but launch fails with FairPlay `-42004` (not yet working, tracked in [#19](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/19)) |
 
-✅ verified on real hardware · 🔧 in progress · ⏳ not yet verified. The table covers the Yoga Slim 7x (83ED, X1E-78-100, 32 GB). The optional `X1E_SOC=x1p-64-100-16g` profile targets the 10-core X1P-64-100. A contributor tested it with additional local fixes. [Install guide](docs/en/install.md) · [Community report #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
+✅ verified on real hardware · 🔧 in progress · ⏳ not yet verified. The table covers the Yoga Air 14s Q8X9 / Yoga Slim 7x (83ED, Snapdragon X Plus X1P-64-100, 10-core 4+3+3, 32 GB), matching `X1E_SOC=x1p-64-100-32g`. The `X1E_SOC=x1p-64-100-16g` profile targets the 10-core X1P-64-100 with 16 GB; a contributor tested it with additional local fixes. [Install guide](docs/en/install.md) · [Community report #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
 
 ## Quick start
 

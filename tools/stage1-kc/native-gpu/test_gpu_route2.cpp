@@ -22,7 +22,7 @@ static void testSpeedBinDecode()
     assert(x1e_gpu::decodeX1eGpuSpeedBin((0xA5u) | (1u << 15) | (0x12u << 24), &bin, &opp));
     assert(bin == 1u && opp == 13u);
 
-    // bin = 2 (X1E-78-100) -> OPP 11 (1250 MHz)
+    // bin = 2 -> OPP 11 (1250 MHz)
     assert(x1e_gpu::decodeX1eGpuSpeedBin((2u << 15) | 0x43u, &bin, &opp));
     assert(bin == 2u && opp == 11u);
 

@@ -1,6 +1,6 @@
 # X1E NVMe Stage-1 驱动调试报告（v3→v10，2026-12-31 至 2027-01-01）
 
-机型：Yoga Slim 7x 83ED（Snapdragon X Elite，SoC 平台 qcom,x1e80100；官方 SKU X1E-78-100 12C 3.4GHz），UniXNU/macOS 27.3
+机型：联想 Yoga Air 14s Q8X9（Yoga Slim 7x，83ED；Snapdragon X Plus X1P-64-100，10 核 4+3+3；32 GB LPDDR5X；SoC 平台 qcom,x1e80100），UniXNU/macOS 27.3
 盘：Micron MTFDKCD1T0TGE 1TB。存储布局：p4 主 APFS 容器 632.4GB + p5 ISC 引导容器 511.3MB（磁盘最尾部）。
 
 ## 症状

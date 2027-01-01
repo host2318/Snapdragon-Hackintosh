@@ -6,7 +6,7 @@
 
 ## 主线历史最高成绩（截至 2026-12-19，macOS 27.3 26C60）
 
-测试机：联想 Yoga Slim 7x 83ED，X1E-78-100，32 GB LPDDR5X-8448，接交流电源，90 Hz。
+测试机：联想 Yoga Air 14s Q8X9（Yoga Slim 7x，83ED），Snapdragon X Plus X1P-64-100（10 核 4+3+3），32 GB LPDDR5X，接交流电源，90 Hz。
 
 ### Geekbench 7.1
 
