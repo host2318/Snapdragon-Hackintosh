@@ -6,7 +6,7 @@ This page records current performance, what the major optimizations gained, and 
 
 ## Mainline best results (as of 2026-12-19, macOS 27.3 26C60)
 
-Test machine: Lenovo Yoga Air 14s Q8X9 (Yoga Slim 7x, 83ED), Snapdragon X Plus X1P-64-100 (10-core 4+3+3), 32 GB LPDDR5X, on AC power, 90 Hz.
+Test machine: Lenovo Yoga Slim 7x 83ED, X1E-78-100, 32 GB LPDDR5X-8448, on AC power, 90 Hz.
 
 ### Geekbench 7.1
 

@@ -5,8 +5,8 @@
 <h1 align="center">Snapdragon Hackintosh</h1>
 
 <p align="center">
-  <b>在驍龍 X 系列筆電上，從 UEFI 直接開機進入 macOS 27</b><br>
-  Lenovo Yoga Air 14s Q8X9（Yoga Slim 7x）· Snapdragon X Plus X1P-64-100 · 10 核 Oryon · Adreno X1-85 · macOS 27.3（26C60）
+  <b>在驍龍 X Elite 筆電上，從 UEFI 直接開機進入 macOS 27</b><br>
+  Lenovo Yoga Slim 7x · X1E-78-100 · 12 核 Oryon · Adreno X1-85 · macOS 27.3（26C60）
 </p>
 
 <p align="center">
@@ -29,7 +29,7 @@
 
 ## 這是什麼
 
-Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X 系列筆電（X1P-64-100）上執行**：不用虛擬機，也不借助 Linux 宿主。開機鏈為：
+Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X Elite 筆電上執行**：不用虛擬機，也不借助 Linux 宿主。開機鏈為：
 
 ```
 原廠 Insyde UEFI → UniXNU 開機選單 → DarwinBoot → XNU（EL1，Gunyah 位於 EL2）+ 原生驅動程式
@@ -74,7 +74,7 @@ Snapdragon Hackintosh 讓 macOS 27 **直接在驍龍 X 系列筆電（X1P-64-100
 | iPhone 鏡像輸出 / 並行 / 接力 | ⏳ | 待驗證 |
 | App Store iOS / iPadOS 應用 | ⏳ | 社群實測可下載安裝，啟動階段因 FairPlay `-42004` 失敗（尚未驗證可用，追蹤於 [#19](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/19)） |
 
-✅ 已在實機驗證 · 🔧 除錯中 · ⏳ 待驗證。表中結果來自 Yoga Air 14s Q8X9 / Yoga Slim 7x（83ED，Snapdragon X Plus X1P-64-100，10 核 4+3+3，32 GB），對應 `X1E_SOC=x1p-64-100-32g`。16 GB 的 X1P-64-100 機型可用 `X1E_SOC=x1p-64-100-16g`，社群實測使用了另含本機修正的建置版本。[安裝教學](docs/zh-TW/install.md) · [社群實測 #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
+✅ 已在實機驗證 · 🔧 除錯中 · ⏳ 待驗證。表中結果來自 Yoga Slim 7x（83ED，X1E-78-100，32 GB）。選配設定 `X1E_SOC=x1p-64-100-16g` 適用於 10 核 X1P-64-100，社群實測使用了另含本機修正的建置版本。[安裝教學](docs/zh-TW/install.md) · [社群實測 #59](https://github.com/sqlsec/Snapdragon-Hackintosh/pull/59)
 
 ## 快速開始
 

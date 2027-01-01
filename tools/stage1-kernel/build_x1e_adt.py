@@ -137,8 +137,7 @@ IDENTITIES = {
 
 DEFAULT_SOC = "x1e80100-83ed"
 SOC_PROFILES = {
-    # 83ED 32 GiB default profile: 12 cores in 4+4+4, 8P+4E, 30 GiB high DRAM.
-    # 10-core 4+3+3 X1P-64-100 32 GiB machines (Yoga Air 14s Q8X9) use x1p-64-100-32g.
+    # Yoga Slim 7x 83ED 32 GiB (Snapdragon X Elite X1E-78-100): 12 cores in 4+4+4, 8P+4E, 30 GiB high DRAM.
     "x1e80100-83ed": {
         "mpidrs": (
             0x00000, 0x00100, 0x00200, 0x00300,
@@ -547,7 +546,7 @@ def main():
     parser.add_argument("--identity", default="Mac17,9", choices=sorted(IDENTITIES), help="Model identity (default Mac17,9 = 14-inch M5 Pro)")
     parser.add_argument("--root-model", default="", help="Override root device-tree 'model' property (default: identity preset)")
     parser.add_argument("--soc", choices=sorted(SOC_PROFILES), default=DEFAULT_SOC,
-                        help="SoC/board profile: x1e80100-83ed (default: 12-core 32 GiB), x1p-64-100-32g (10-core 4+3+3 32 GiB) or x1p-64-100-16g (10-core 4+3+3 16 GiB)")
+                        help="SoC/board profile: x1e80100-83ed (default: 12-core 32 GiB) or x1p-64-100-16g (10-core 4+3+3 16 GiB)")
     parser.add_argument("--ecore-count", type=int, default=None,
                         help="Number of trailing CPUs marked cluster-type 'E' for sched_amp (default: profile value)")
     parser.add_argument("--dram-base", type=lambda s: int(s, 0), default=None,
