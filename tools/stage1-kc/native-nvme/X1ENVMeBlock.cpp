@@ -84,7 +84,7 @@ constexpr uint16_t kSyncCQID = 2;                   // sync queue completion —
                                                     // poll, so the odd-CQ interrupt convention is moot.
 constexpr unsigned kSyncEntries = 8;
 constexpr IOByteCount kPageSize = 4096;
-constexpr IOByteCount kBounceBytes = 128 * 1024;    // 32 contiguous 4 KiB pages per NVMe read
+constexpr IOByteCount kBounceBytes = 256 * 1024;    // 32 contiguous 4 KiB pages per NVMe read
 constexpr unsigned kAsyncSlots = 16;                // max commands in flight on the async queue
 constexpr uint32_t kAsyncTimeoutMs = 15000;         // per-command watchdog (poller)
 static_assert((kAsyncSlots & (kAsyncSlots - 1)) == 0, "kAsyncSlots must be a power of two (cid packing)");
