@@ -60,3 +60,4 @@
 0060-x1e-s2idle-deep-gwdt-escort.patch
 0061-x1e-s2idle-deep-step-trace.patch
 0062-x1e-s2idle-cpu-off-stuck-diag.patch
+0063-x1e-early-gate-switchable-idle.patch

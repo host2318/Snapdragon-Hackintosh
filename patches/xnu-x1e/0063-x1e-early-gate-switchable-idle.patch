@@ -1,0 +1,85 @@
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 1111111..2222222 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -400,10 +400,22 @@
+  * matching Linux cpuidle_psci_domain_init).
+  * Does not enable runtime CPU_SUSPEND; debug.x1e_cpu_idle_psci remains 0 (WFI).
+  */
++int
++x1e_early_gate_enabled(void)
++{
++	uint32_t x1e_eg = 0u; /* B1 experiment KC: early gate OFF by default (toml untouched) */
++	PE_parse_boot_argn("x1e-early-gate", &x1e_eg, sizeof(x1e_eg));
++	return x1e_eg != 0u;
++}
++
+ void x1e_psci_post_smp_osi_init(void);
+ void
+ x1e_psci_post_smp_osi_init(void)
+ {
++	if (!x1e_early_gate_enabled()) {
++		printf("[x1e-early-gate] skip post-SMP OSI init (x1e-early-gate=0)\n");
++		return;
++	}
+ 	processor_t prev = thread_bind(master_processor);
+ 	thread_block(THREAD_CONTINUE_NULL);
+ 	x1e_psci_osi_cpu = cpu_number();
+@@ -1849,7 +1861,9 @@
+ 	if (cpu == cpu_number()) {
+ 		/* Current CPU is already running, just needs initialization */
+ 		cpu_machine_init();
+-		os_atomic_andnot(&cpu_data_ptr->cpu_signal, SIGPdisabled, acq_rel);
++		if (x1e_early_gate_enabled()) {
++			os_atomic_andnot(&cpu_data_ptr->cpu_signal, SIGPdisabled, acq_rel);
++		}
+ 		configure_coresight_registers(cpu_data_ptr);
+ 	} else {
+ 		thread_t first_thread;
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 1111111..2222222 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -779,7 +779,10 @@
+ ml_cpu_up(void)
+ {
+ 	cpu_data_t *cpu_data_ptr = getCpuDatap();
+-	os_atomic_andnot(&cpu_data_ptr->cpu_signal, SIGPdisabled, acq_rel);
++	extern int x1e_early_gate_enabled(void);
++	if (x1e_early_gate_enabled()) {
++		os_atomic_andnot(&cpu_data_ptr->cpu_signal, SIGPdisabled, acq_rel);
++	}
+ 
+ 	assert(!bit_test(os_atomic_load(&ml_cpu_up_processors, relaxed), cpu_data_ptr->cpu_number));
+ 
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index 1111111..2222222 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -936,9 +936,10 @@
+ 		}
+ 		{
+ 			extern void x1e_psci_post_smp_osi_init(void);
++			extern int x1e_early_gate_enabled(void);
+ 			uint32_t x1e_osi = 1U;
+ 			PE_parse_boot_argn("x1e-psci-osi", &x1e_osi, sizeof(x1e_osi));
+-			if (x1e_osi != 0U) {
++			if (x1e_osi != 0U && x1e_early_gate_enabled()) {
+ 				x1e_psci_post_smp_osi_init();
+ 			}
+ 		}
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 1111111..2222222 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -1242,6 +1242,10 @@
+ 	x1e_shutdown_wd_call = thread_call_allocate(x1e_shutdown_wd_cb, NULL);
+ 	x1e_boot_wd_call = thread_call_allocate(x1e_boot_wd_cb, NULL);
+ 	uint32_t bwd_secs = 0;
++	{
++		extern int x1e_early_gate_enabled(void);
++		if (!x1e_early_gate_enabled()) { return; }
++	}
+ 	if (x1e_boot_wd_call != NULL &&
+ 	    PE_parse_boot_argn("x1e-boot-wdog", &bwd_secs, sizeof(bwd_secs)) && bwd_secs > 0) {
+ 		if (bwd_secs < 60) {
