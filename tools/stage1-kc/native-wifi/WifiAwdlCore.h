@@ -513,6 +513,7 @@ struct sheng_awdl_ioctl_state {
   uint32_t explicit_awdl_active;    /* active explicit AWDL transfers (AirDrop/Sidecar/Rapport) */
   uint32_t infra_airplay_active;    /* active infra-only transactions (AirPlay/Media Playing) */
   uint32_t active_service_count;    /* active local service TLVs from IOCTL 120 */
+  uint32_t demand_service_count;    /* on-demand IOCTL 120 TLVs (0x01 browse or _airdrop 0x02) */
   uint32_t active_advertiser_count; /* active peer advertisers from IOCTL 229 */
   uint32_t userspace_service_count; /* count from IOCTL 395 */
   uint32_t mi_bitmap;
@@ -744,6 +745,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_clear_traffic_and_services(str
   if (clear_services) {
     st->service_tlvs_len = 0u;
     st->active_service_count = 0u;
+    st->demand_service_count = 0u;
     st->service_params_len = 0u;
     st->service_sui = 0u;
     if (ops && ops->set_service_tlvs) (void)ops->set_service_tlvs(ops->ctx, NULL, 0u);
@@ -1128,6 +1130,33 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_push_service_tlvs(
   (void)ops->set_service_tlvs(ops->ctx, total ? out : NULL, total);
 }
 
+/* Count IOCTL 120 service TLVs that represent active on-demand AWDL discovery rather than
+ * always-on background registrations (AAAA/ARPA/_applicationservicepairing/_appsvcprepair):
+ * - 0x01 Service Request (active Bonjour browse over AWDL, e.g. Finder AirDrop browser)
+ * - 0x02 Service Response whose expanded DNS name matches AirDrop (e.g. BLE-woken receiver). */
+static inline SHENG_AWDL_NOINLINE uint32_t sheng_awdl_count_demand_services(struct sheng_awdl_ioctl_state *st) {
+  static const char kDemandTag[] SHENG_AWDL_DC = "airdrop";
+  uint32_t count = 0u;
+  size_t cur = 0u;
+  struct sheng_awdl_svc_rec r;
+  size_t name_len = 0u;
+  while (cur + 3u <= st->service_tlvs_len) {
+    const uint8_t ttype = st->service_tlvs[cur];
+    const size_t rl = 3u + ((size_t)st->service_tlvs[cur + 1u] | ((size_t)st->service_tlvs[cur + 2u] << 8));
+    if (cur + rl > st->service_tlvs_len) break;
+    if (ttype == 0x01u) {
+      count++;
+    } else if (ttype == 0x02u &&
+               sheng_awdl_svc_classify(st, st->service_tlvs + cur, &r, &name_len) == SHENG_AWDL_SVC_QUEUED &&
+               name_len > 1u &&
+               sheng_awdl_contains_ci((const char *)st->svc_name, name_len - 1u, kDemandTag)) {
+      count++;
+    }
+    cur += rl;
+  }
+  return count;
+}
+
 /* Add or remove raw [u8 type, u16le len, val[len]] service TLVs in st->service_tlvs
  * with exact deduplication so repeated AirDrop advertise/browse refreshes never overflow. */
 static inline SHENG_AWDL_NOINLINE void sheng_awdl_service_tlvs_apply(struct sheng_awdl_ioctl_state *st,
@@ -1136,6 +1165,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_service_tlvs_apply(struct shen
   if (is_delete && data_len == 0u) {
     st->service_tlvs_len = 0u;
     st->active_service_count = 0u;
+    st->demand_service_count = 0u;
     return;
   }
   size_t off = 0u;
@@ -1175,6 +1205,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_service_tlvs_apply(struct shen
     off += rec_len;
   }
   st->active_service_count = sheng_awdl_count_tlvs(st->service_tlvs, st->service_tlvs_len);
+  st->demand_service_count = sheng_awdl_count_demand_services(st);
 }
 
 /* Pin the AWDL country. APs with automatic channel selection may announce a foreign or changing Country IE, which moves
@@ -1271,6 +1302,7 @@ static inline int sheng_awdl_want_active(const struct sheng_awdl_ioctl_state *st
   in.sync_requested = st->sync_requested;
   in.idle_ps_mode = st->idle_ps_mode;
   in.explicit_awdl_active = st->explicit_awdl_active;
+  in.demand_service_count = st->demand_service_count;
   in.active_service_count = st->active_service_count;
   in.userspace_service_count = st->userspace_service_count;
   in.infra_airplay_active = st->infra_airplay_active;

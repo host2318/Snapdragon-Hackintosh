@@ -639,7 +639,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     nw_wifi_awdl_status drv = {};
     nw_wifi_awdl_status_get(&drv);
     uint8_t syncEn = 0, powerOn = 0, sleeping = 0;
-    uint32_t operMode = 0, peerTr = 0, explTr = 0, infraTr = 0, svcCnt = 0, advCnt = 0, masterCh = 0, secCh = 0;
+    uint32_t operMode = 0, peerTr = 0, explTr = 0, infraTr = 0, svcCnt = 0, demandSvcCnt = 0, advCnt = 0, masterCh = 0, secCh = 0;
     char cc[3] = "XX";
     uint8_t selfMac[6] = {};
     IOLockLock(gAwdlLock);
@@ -651,6 +651,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     explTr = gAwdlState->explicit_awdl_active;
     infraTr = gAwdlState->infra_airplay_active;
     svcCnt = gAwdlState->active_service_count;
+    demandSvcCnt = gAwdlState->demand_service_count;
     advCnt = gAwdlState->active_advertiser_count;
     masterCh = gAwdlState->master_chan;
     secCh = gAwdlState->sec_master_chan;
@@ -697,7 +698,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         buf, sizeof(buf),
         "started=1 attached=%u power=%u sleep=%u sync=%u drv_en=%u oper_mode=%u is_master=%u ch6_active=%u coex2g=%u idle_ps=%u freq=%u cc=%s%s master_ch=%u sec_ch=%u\n"
         "mac: self=%02x:%02x:%02x:%02x:%02x:%02x master=%02x:%02x:%02x:%02x:%02x:%02x\n"
-        "ctrl: traffic=%u(explicit=%u infra=%u) services=%u advertisers=%u\n"
+        "ctrl: traffic=%u(explicit=%u infra=%u) services=%u(demand=%u) advertisers=%u\n"
         "proto: psf_tx=%u psf_rx=%u mif_tx=%u mif_rx=%u drv_tx=%u drv_rx=%u drv_drop=%u\n"
         "ifnet: tx=%u tx_drop=%u rx=%u rx_drop=%u af_rx=%u af_drop=%u\n"
         "perf: txl_n=%u txl_avg_us=%u ud_ok=%u ud_disc=%u ud_noack=%u again=%u lost=%u free=%u/%u rx_retry=%u roc_avg_ms=%u txp=%#x/%#x\n"
@@ -708,7 +709,7 @@ int awdlStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         __atomic_load_n(&gAwdlCoex2g, __ATOMIC_RELAXED), __atomic_load_n(&gAwdlIdlePs, __ATOMIC_RELAXED), drv.current_freq_mhz, cc, ccLocked ? "(locked)" : "", masterCh, secCh,
         selfMac[0], selfMac[1], selfMac[2], selfMac[3], selfMac[4], selfMac[5],
         drv.master_mac[0], drv.master_mac[1], drv.master_mac[2], drv.master_mac[3], drv.master_mac[4], drv.master_mac[5],
-        peerTr, explTr, infraTr, svcCnt, advCnt,
+        peerTr, explTr, infraTr, svcCnt, demandSvcCnt, advCnt,
         drv.tx_psf, drv.rx_psf, drv.tx_mif, drv.rx_mif, drv.tx_data, drv.rx_data, drv.rx_dropped,
         gAwdlTxCount, gAwdlTxDrop, gAwdlRxCount, gAwdlRxDrop, gAwdlAfRxCount, gAwdlAfRxDrop,
         ua.txl_n, avgTxUs, ua.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_OK], ua.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_DISCARD],
