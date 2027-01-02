@@ -1336,6 +1336,16 @@ X1ENVMeBlock::completerLoop()
     }
 }
 
+static bool nvme_trace_enabled()
+{
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        uint32_t v = 0;
+        cached = (PE_parse_boot_argn("x1e-nvme-trace", &v, sizeof(v)) && v != 0) ? 1 : 0;
+    }
+    return cached != 0;
+}
+
 IOReturn
 X1ENVMeBlock::doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions)
 {
@@ -1361,8 +1371,10 @@ X1ENVMeBlock::doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions)
     c.nsid = 1;
     int st = submit(sync_, c, nullptr);
     clock_get_uptime(&tfe);
-    IOLog("[x1e-nvme] v10 flush#%llu st=%d dt=%llu\n",
-        (unsigned long long)flush_idx, st, (unsigned long long)(tfe - tfs));
+    if (nvme_trace_enabled() || st != 0) {
+        IOLog("[x1e-nvme] v10 flush#%llu st=%d dt=%llu\n",
+            (unsigned long long)flush_idx, st, (unsigned long long)(tfe - tfs));
+    }
     IOLockUnlock(io_lock_);
     return (st == 0) ? kIOReturnSuccess : kIOReturnIOError;
 }
@@ -1383,7 +1395,7 @@ X1ENVMeBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 
     const unsigned trace_idx = __atomic_add_fetch(&dbg_rw_count_, 1, __ATOMIC_RELAXED);
     uint64_t t0 = 0;
     clock_get_uptime(&t0);
-    const bool trace_this = (trace_idx <= 256 || write || (trace_idx & 0x3Fu) == 1);
+    const bool trace_this = nvme_trace_enabled() && (trace_idx <= 256 || write || (trace_idx & 0x3Fu) == 1);
     if (trace_this) {
         IOLog("[x1e-nvme] v10 io#%u t=%llu %s lba=%llu n=%llu\n",
             trace_idx, (unsigned long long)t0, write ? "W" : "R",
