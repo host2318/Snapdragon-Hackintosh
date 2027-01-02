@@ -1100,7 +1100,7 @@ X1ENVMeBlock::abandon_slot_locked(unsigned idx, int32_t err)
     }
     s.ctx = nullptr;
     s.in_use = false;
-    s.gen++;
+    s.gen = (s.gen + 1u) & 0x0fffu;
     IOLockWakeup(slot_lock_, &slots_[0].in_use, true);
 }
 
@@ -1242,7 +1242,7 @@ X1ENVMeBlock::pollerLoop()
             const unsigned idx = cid & (kAsyncSlots - 1);
             const uint32_t gen = (uint32_t)(cid >> 4) & 0x0fffu;
             Slot &s = slots_[idx];
-            if (s.gen != gen || !s.in_use || s.abandoned) {
+            if ((s.gen & 0x0fffu) != gen || !s.in_use || s.abandoned) {
                 IOLog("[x1e-nvme] stale CQE cid=0x%x idx=%u c_gen=%u s_gen=%u in_use=%d aband=%d head=%u tail=%u phase=%u\n",
                     cid, idx, gen, s.gen, (int)s.in_use, (int)s.abandoned, io_.head, io_.tail, io_.phase);
                 continue;
@@ -1271,7 +1271,7 @@ X1ENVMeBlock::pollerLoop()
                 s.ctx = nullptr;
                 s.in_use = false;
                 s.abandoned = false;
-                s.gen++;
+                s.gen = (s.gen + 1u) & 0x0fffu;
                 IOLockWakeup(slot_lock_, &slots_[0].in_use, false);
                 IOLockUnlock(slot_lock_);
             }
