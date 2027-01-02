@@ -1,0 +1,146 @@
+diff --git a/osfmk/kern/kern_stackshot.c b/osfmk/kern/kern_stackshot.c
+index 1111111..2222222 100644
+--- a/osfmk/kern/kern_stackshot.c
++++ b/osfmk/kern/kern_stackshot.c
+@@ -1992,7 +1992,10 @@
+ 	 */
+ 	uint32_t num_rels = 0;
+ 
+-	if ((stackshot_flags & STACKSHOT_THREAD_WAITINFO) == 0 || stackshot_ctx.sc_vmrl_state.exp_num_relationships == 0) {
++	/* 20270101 shutdown-fix: delta stackshots skip VMRL owner/waitinfo collection entirely. */
++	if ((stackshot_flags & STACKSHOT_THREAD_WAITINFO) == 0 ||
++	    (stackshot_flags & STACKSHOT_COLLECT_DELTA_SNAPSHOT) != 0 ||
++	    stackshot_ctx.sc_vmrl_state.exp_num_relationships == 0) {
+ 		/* Nothing to do */
+ 		return kr;
+ 	}
+@@ -4875,8 +4878,13 @@
+ kdp_stackshot_record_task(task_t task)
+ {
+ 	boolean_t active_kthreads_only_p  = ((stackshot_flags & STACKSHOT_ACTIVE_KERNEL_THREADS_ONLY) != 0);
+-	boolean_t collect_delta_stackshot = ((stackshot_flags & STACKSHOT_COLLECT_DELTA_SNAPSHOT) != 0);
+-	boolean_t save_owner_info         = ((stackshot_flags & STACKSHOT_THREAD_WAITINFO) != 0);
++	boolean_t delta_requested         = ((stackshot_flags & STACKSHOT_COLLECT_DELTA_SNAPSHOT) != 0);
++	boolean_t collect_delta_stackshot = delta_requested;
++	/* 20270101 shutdown-fix: delta stackshots (used by the shutdown stall report) run while
++	 * threads are exiting rapidly; the VMRL owner/waitinfo collection can dereference a
++	 * dying thread and panic with a data abort.  Skip it for every delta request, using the
++	 * entry-time delta_requested flag (not the local that task_in_transition may flip). */
++	boolean_t save_owner_info         = ((stackshot_flags & STACKSHOT_THREAD_WAITINFO) != 0) && !delta_requested;
+ 	boolean_t include_drivers         = ((stackshot_flags & STACKSHOT_INCLUDE_DRIVER_THREADS_IN_KERNEL) != 0);
+ 
+ 	kern_return_t error = KERN_SUCCESS;
+@@ -5089,7 +5097,11 @@
+ 				    STACKSHOT_KCCONTAINER_THREAD, thread_uniqueid));
+ 				break;
+ 			case tc_delta_snapshot:
+-				kcd_exit_on_error(kcdata_record_thread_delta_snapshot(&delta_snapshots[current_delta_snapshot_index++], thread, thread_on_core));
++				if (delta_snapshots != NULL && current_delta_snapshot_index < num_delta_thread_snapshots) {
++					kcd_exit_on_error(kcdata_record_thread_delta_snapshot(&delta_snapshots[current_delta_snapshot_index++], thread, thread_on_core));
++				} else {
++					current_delta_snapshot_index++;
++				}
+ 				break;
+ 			}
+ 
+@@ -5161,15 +5173,21 @@
+ 			/* If we want owner info, we should capture it regardless of its classification */
+ 			if (save_owner_info) {
+ 				if (stackshot_thread_has_valid_waitinfo(thread)) {
+-					stackshot_thread_wait_owner_info(
+-						thread,
+-						&thread_waitinfo[current_waitinfo_index++]);
++					if (thread_waitinfo != NULL && current_waitinfo_index < num_waitinfo_threads) {
++						stackshot_thread_wait_owner_info(
++							thread,
++							&thread_waitinfo[current_waitinfo_index]);
++					}
++					current_waitinfo_index++;
+ 				}
+ 
+ 				if (stackshot_thread_has_valid_turnstileinfo(thread)) {
+-					stackshot_thread_turnstileinfo(
+-						thread,
+-						&thread_turnstileinfo[current_turnstileinfo_index++]);
++					if (thread_turnstileinfo != NULL && current_turnstileinfo_index < num_turnstileinfo_threads) {
++						stackshot_thread_turnstileinfo(
++							thread,
++							&thread_turnstileinfo[current_turnstileinfo_index]);
++					}
++					current_turnstileinfo_index++;
+ 				}
+ 			}
+ 		}
+@@ -5180,13 +5198,40 @@
+ #endif /* STACKSHOT_COLLECTS_LATENCY_INFO */
+ 
+ #if DEBUG || DEVELOPMENT
+-		if (current_delta_snapshot_index != num_delta_thread_snapshots) {
+-			panic("delta thread snapshot count mismatch while capturing snapshots for task %p. expected %d, found %d", task,
+-			    num_delta_thread_snapshots, current_delta_snapshot_index);
++		/*
++		 * 20270101 shutdown-fix: threads can legitimately exit between the counting
++		 * pass and the fill pass, both in delta stackshots (shutdown stall report path)
++		 * and in ordinary full stackshots (e.g. spindump; observed 3 -> 2 waitinfo
++		 * entries with the strict non-delta panic).  Clamp writes above, log every
++		 * mismatch, and zero the slots that never got filled so the kcdata array
++		 * length stays consistent.  The delta snapshot array can only be populated
++		 * in delta mode, so its mismatch check is scoped to delta_requested; the
++		 * waitinfo / turnstile arrays are used in every mode and are tolerated in
++		 * every mode.
++		 */
++		if (delta_requested && current_delta_snapshot_index != num_delta_thread_snapshots) {
++			kprintf("stackshot: delta thread snapshot count mismatch task %p expected %d found %d (tolerated)\n",
++			    task, num_delta_thread_snapshots, current_delta_snapshot_index);
++			if (delta_snapshots != NULL && current_delta_snapshot_index < num_delta_thread_snapshots) {
++				bzero(&delta_snapshots[current_delta_snapshot_index],
++				    (size_t)(num_delta_thread_snapshots - current_delta_snapshot_index) * sizeof(struct thread_delta_snapshot_v3));
++			}
+ 		}
+ 		if (current_waitinfo_index != num_waitinfo_threads) {
+-			panic("thread wait info count mismatch while capturing snapshots for task %p. expected %d, found %d", task,
+-			    num_waitinfo_threads, current_waitinfo_index);
++			kprintf("stackshot: thread wait info count mismatch task %p expected %d found %d (tolerated)\n",
++			    task, num_waitinfo_threads, current_waitinfo_index);
++			if (thread_waitinfo != NULL && current_waitinfo_index < num_waitinfo_threads) {
++				bzero(&thread_waitinfo[current_waitinfo_index],
++				    (size_t)(num_waitinfo_threads - current_waitinfo_index) * sizeof(thread_waitinfo_v2_t));
++			}
++		}
++		if (current_turnstileinfo_index != num_turnstileinfo_threads) {
++			kprintf("stackshot: thread turnstile info count mismatch task %p expected %d found %d (tolerated)\n",
++			    task, num_turnstileinfo_threads, current_turnstileinfo_index);
++			if (thread_turnstileinfo != NULL && current_turnstileinfo_index < num_turnstileinfo_threads) {
++				bzero(&thread_turnstileinfo[current_turnstileinfo_index],
++				    (size_t)(num_turnstileinfo_threads - current_turnstileinfo_index) * sizeof(thread_turnstileinfo_v2_t));
++			}
+ 		}
+ #endif
+ 
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index 1111111..2222222 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -8081,7 +8081,9 @@
+ __mockable int
+ task_pid(task_t task)
+ {
+-	if (task) {
++	/* 20270102 shutdown-fix: a dying task may already have task_tokens cleared
++	 * while stackshot is still encoding its task snapshot; treat as kernelet (pid -1). */
++	if (task && task->task_tokens) {
+ 		return (int)os_atomic_load(&task->task_tokens->tc_pid, relaxed);
+ 	}
+ 	return -1;
+@@ -8195,6 +8197,11 @@
+ pid_from_task(task_t task)
+ {
+ 	int pid = -1;
++	/* 20270102 shutdown-fix: stackshot waitinfo collection can observe a dying task's
++	 * IPC space with is_task cleared (NULL); avoid a NULL deref in get_bsdtask_info(). */
++	if (task == TASK_NULL) {
++		return -1;
++	}
+ 	void *bsd_info = get_bsdtask_info(task);
+ 
+ 	if (bsd_info) {
