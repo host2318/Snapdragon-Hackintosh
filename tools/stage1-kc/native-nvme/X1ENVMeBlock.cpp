@@ -74,7 +74,7 @@ namespace {
 constexpr uint64_t kEcamRootPort = 0x70000000ULL;   // PCIe segment 6, bus 0
 constexpr uint64_t kEcamSSD = 0x70100000ULL;        // PCIe segment 6, bus 1, dev 0, fn 0
 constexpr unsigned kAdminEntries = 16;
-constexpr unsigned kIOEntries = 32;
+constexpr unsigned kIOEntries = 64;
 constexpr uint16_t kIOQueueID = 1;                  // async queue (poller-harvested; proven upstream pairing)
 constexpr uint16_t kSyncSQID = 2;                   // sync queue submission
 constexpr uint16_t kSyncCQID = 2;                   // sync queue completion — MUST stay 2: v3/v4 used 3
@@ -1219,7 +1219,8 @@ X1ENVMeBlock::pollerLoop()
             }
             cq_touch(io_);
             volatile CQE *cq = cq_mem(io_);
-            const uint16_t st = cq[io_.head].status;
+            const uint32_t dw3 = *reinterpret_cast<volatile const uint32_t *>(&cq[io_.head].cid);
+            const uint16_t st = static_cast<uint16_t>(dw3 >> 16);
             if ((st & 1u) != io_.phase) {
                 const uint32_t csts = bar_.r32(kCSTS);
                 if (csts == 0xffffffffu || (csts & kCSTS_CFS)) {
@@ -1228,11 +1229,12 @@ X1ENVMeBlock::pollerLoop()
                 }
                 break;
             }
+            __builtin_arm_dmb(0x9); // ishld: ensure DMA bounce data is observed after phase flip
             if (__atomic_sub_fetch(&outstanding_, 1, __ATOMIC_RELEASE) < 0) {
                 __atomic_store_n(&outstanding_, 0, __ATOMIC_RELEASE);
             }
             const uint16_t nvme_st = (st >> 1) & 0x7fff;
-            const uint16_t cid = cq[io_.head].cid;
+            const uint16_t cid = static_cast<uint16_t>(dw3 & 0xffffu);
             io_.head = (io_.head + 1) % io_.entries;
             if (io_.head == 0) {
                 io_.phase ^= 1;
@@ -1242,13 +1244,26 @@ X1ENVMeBlock::pollerLoop()
             const unsigned idx = cid & (kAsyncSlots - 1);
             const uint32_t gen = (uint32_t)(cid >> 4) & 0x0fffu;
             Slot &s = slots_[idx];
-            if ((s.gen & 0x0fffu) != gen || !s.in_use || s.abandoned) {
+            CmdCtx *ctx = nullptr;
+            IOByteCount bytes = 0;
+            bool slot_ok = false;
+            uint32_t s_gen_snap = 0;
+            bool s_in_use_snap = false, s_aband_snap = false;
+            IOLockLock(slot_lock_);
+            s_gen_snap = s.gen;
+            s_in_use_snap = s.in_use;
+            s_aband_snap = s.abandoned;
+            if ((s.gen & 0x0fffu) == gen && s.in_use && !s.abandoned && s.ctx != nullptr) {
+                ctx = s.ctx;
+                bytes = (IOByteCount)s.nblks * block_size_;
+                slot_ok = true;
+            }
+            IOLockUnlock(slot_lock_);
+            if (!slot_ok) {
                 IOLog("[x1e-nvme] stale CQE cid=0x%x idx=%u c_gen=%u s_gen=%u in_use=%d aband=%d head=%u tail=%u phase=%u\n",
-                    cid, idx, gen, s.gen, (int)s.in_use, (int)s.abandoned, io_.head, io_.tail, io_.phase);
+                    cid, idx, gen, s_gen_snap, (int)s_in_use_snap, (int)s_aband_snap, io_.head, io_.tail, io_.phase);
                 continue;
             }
-            CmdCtx *ctx = s.ctx;
-            const IOByteCount bytes = (IOByteCount)s.nblks * block_size_;
             const int32_t stx = nvme_st ? kIOReturnIOError : kIOReturnSuccess;
             if (!stx && !s.is_write) {
                 IOFlushProcessorCache(kernel_task, (IOVirtualAddress)s.bounce.va, bytes);
@@ -1298,7 +1313,7 @@ X1ENVMeBlock::pollerLoop()
                     IOLog("[x1e-nvme] async command qid1 idx=%u gen=%u lba=%llu nblks=%u timed out (head=%u tail=%u phase=%u out=%d csts=0x%x cq_st=0x%x cq_cid=0x%x)\n",
                         i, s.gen, s.lba, s.nblks, io_.head, io_.tail, io_.phase,
                         __atomic_load_n(&outstanding_, __ATOMIC_RELAXED),
-                        bar_.r32(kCSTS), cq_mem(io_)[io_.head].status, cq_mem(io_)[io_.head].cid);
+                        bar_.r32(kCSTS), (unsigned)(*reinterpret_cast<volatile const uint32_t *>(&cq_mem(io_)[io_.head].cid) >> 16), (unsigned)(*reinterpret_cast<volatile const uint32_t *>(&cq_mem(io_)[io_.head].cid) & 0xffffu));
                     abandon_slot_locked(i, kIOReturnIOError);
                     abandoned_any = true;
                 }
@@ -1516,8 +1531,6 @@ X1ENVMeBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 
                 IOLockSleepDeadline(slot_lock_, &slots_[0].in_use, uptime_add_ms(1000), THREAD_UNINT);
             }
         }
-        IOLockUnlock(slot_lock_);
-
         s->ctx = ctx;
         s->offset = off;
         s->nblks = chunk;
@@ -1525,6 +1538,7 @@ X1ENVMeBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 
         s->is_write = write;
         s->abandoned = false;
         s->deadline = uptime_add_ms(kAsyncTimeoutMs);
+        IOLockUnlock(slot_lock_);
         bool ok = true;
         if (write) {
             if (buffer->readBytes(off, s->bounce.va, bytes) != bytes) {
