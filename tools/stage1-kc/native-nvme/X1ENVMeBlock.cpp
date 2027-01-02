@@ -645,7 +645,10 @@ X1ENVMeBlock::adopt_controller()
         if ((ssd_cmd & 0x6) != 0x6) {
             ssd.w16(4, ssd_cmd | 0x6);
         }
-        // Enable PCIe ASPM L1 + L1 PM Substates (L1.1/L1.2) + LTR on Root Port & NVMe SSD
+        // PCIe ASPM L1/L1SS: default OFF (matches Linux; avoids L1.2 exit stalls). Enable with x1e-nvme-aspm=1.
+        uint32_t nvme_aspm = 0;
+        PE_parse_boot_argn("x1e-nvme-aspm", &nvme_aspm, sizeof(nvme_aspm));
+        // Configure helper lambdas below
         auto findCap = [](Mapping &w, uint8_t capId) -> uint16_t {
             if (!(w.r16(0x06) & 0x10u)) return 0;
             uint8_t p = static_cast<uint8_t>(w.r16(0x34) & 0xFCu);
@@ -669,26 +672,29 @@ X1ENVMeBlock::adopt_controller()
         const uint16_t rpPcie = findCap(rp, 0x10u), ssdPcie = findCap(ssd, 0x10u);
         const uint16_t rpL1ss = findExtCap(rp, 0x001Eu), ssdL1ss = findExtCap(ssd, 0x001Eu);
         if (rpPcie && ssdPcie) {
-            // Enable LTR if both support it (DevCap2 bit 11 -> DevCtl2 bit 10)
-            if ((rp.r32(rpPcie + 0x24u) & (1u << 11)) && (ssd.r32(ssdPcie + 0x24u) & (1u << 11))) {
+            // Enable LTR if requested and both support it (DevCap2 bit 11 -> DevCtl2 bit 10)
+            if (nvme_aspm != 0 && (rp.r32(rpPcie + 0x24u) & (1u << 11)) && (ssd.r32(ssdPcie + 0x24u) & (1u << 11))) {
                 rp.w16(rpPcie + 0x28u, rp.r16(rpPcie + 0x28u) | (1u << 10));
                 ssd.w16(ssdPcie + 0x28u, ssd.r16(ssdPcie + 0x28u) | (1u << 10));
             }
             // Clear ASPM before programming L1SS
             rp.w16(rpPcie + 0x10u, rp.r16(rpPcie + 0x10u) & ~0x3u);
             ssd.w16(ssdPcie + 0x10u, ssd.r16(ssdPcie + 0x10u) & ~0x3u);
-            if (rpL1ss && ssdL1ss) {
+            if (nvme_aspm != 0 && rpL1ss && ssdL1ss) {
                 uint32_t common = rp.r32(rpL1ss + 0x04u) & ssd.r32(ssdL1ss + 0x04u) & 0x0Fu;
                 if (common) {
                     rp.w32(rpL1ss + 0x08u, (rp.r32(rpL1ss + 0x08u) & ~0x0Fu) | common);
                     ssd.w32(ssdL1ss + 0x08u, (ssd.r32(ssdL1ss + 0x08u) & ~0x0Fu) | common);
                 }
             }
-            // Enable ASPM L1 (bit 1) on Root Port & Endpoint
-            if ((rp.r32(rpPcie + 0x0Cu) & (2u << 10)) && (ssd.r32(ssdPcie + 0x0Cu) & (2u << 10))) {
-                rp.w16(rpPcie + 0x10u, (rp.r16(rpPcie + 0x10u) & ~0x3u) | 0x2u);
-                ssd.w16(ssdPcie + 0x10u, (ssd.r16(ssdPcie + 0x10u) & ~0x3u) | 0x2u);
-                IOLog("[x1e-nvme] PCIe6 ASPM L1%s enabled\n", (rpL1ss && ssdL1ss) ? "+L1SS" : "");
+            if (nvme_aspm != 0) {
+                if ((rp.r32(rpPcie + 0x0Cu) & (2u << 10)) && (ssd.r32(ssdPcie + 0x0Cu) & (2u << 10))) {
+                    rp.w16(rpPcie + 0x10u, (rp.r16(rpPcie + 0x10u) & ~0x3u) | 0x2u);
+                    ssd.w16(ssdPcie + 0x10u, (ssd.r16(ssdPcie + 0x10u) & ~0x3u) | 0x2u);
+                    IOLog("[x1e-nvme] PCIe6 ASPM L1%s enabled\n", (rpL1ss && ssdL1ss) ? "+L1SS" : "");
+                }
+            } else {
+                IOLog("[x1e-nvme] PCIe6 ASPM disabled by default (x1e-nvme-aspm=1 to enable)\n");
             }
         }
         const uint64_t bar0 = ((uint64_t)ssd.r32(0x14) << 32) | (ssd.r32(0x10) & ~0xfULL);
@@ -1237,7 +1243,8 @@ X1ENVMeBlock::pollerLoop()
             const uint32_t gen = (uint32_t)(cid >> 4) & 0x0fffu;
             Slot &s = slots_[idx];
             if (s.gen != gen || !s.in_use || s.abandoned) {
-                // Late/stale completion of an abandoned slot: nothing to account.
+                IOLog("[x1e-nvme] stale CQE cid=0x%x idx=%u c_gen=%u s_gen=%u in_use=%d aband=%d head=%u tail=%u phase=%u\n",
+                    cid, idx, gen, s.gen, (int)s.in_use, (int)s.abandoned, io_.head, io_.tail, io_.phase);
                 continue;
             }
             CmdCtx *ctx = s.ctx;
@@ -1288,8 +1295,10 @@ X1ENVMeBlock::pollerLoop()
             for (unsigned i = 0; i < kAsyncSlots; i++) {
                 Slot &s = slots_[i];
                 if (s.in_use && !s.abandoned && s.deadline && uptime_past(s.deadline)) {
-                    IOLog("[x1e-nvme] async command qid1 idx=%u lba=%llu nblks=%u timed out\n",
-                        i, s.lba, s.nblks);
+                    IOLog("[x1e-nvme] async command qid1 idx=%u gen=%u lba=%llu nblks=%u timed out (head=%u tail=%u phase=%u out=%d csts=0x%x cq_st=0x%x cq_cid=0x%x)\n",
+                        i, s.gen, s.lba, s.nblks, io_.head, io_.tail, io_.phase,
+                        __atomic_load_n(&outstanding_, __ATOMIC_RELAXED),
+                        bar_.r32(kCSTS), cq_mem(io_)[io_.head].status, cq_mem(io_)[io_.head].cid);
                     abandon_slot_locked(i, kIOReturnIOError);
                     abandoned_any = true;
                 }
