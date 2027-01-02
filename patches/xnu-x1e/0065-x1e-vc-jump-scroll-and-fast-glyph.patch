@@ -1,0 +1,110 @@
+SPDX-License-Identifier: APSL-2.0
+
+video_console: quarter-screen jump-scroll and fast 8-pixel glyph blit
+
+Adapted from teyuu5757/Surface-X2-Hackintosh (0009 + 0028, APSL-2.0).
+Avoids pixel-by-pixel full-screen redraw on every newline and removes
+per-character cursor erase/redraw on uncached high-res OLED framebuffers.
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -860,6 +860,27 @@
+ 	}
+ }
+ 
++/*
++ * Quarter-screen jump-scroll (adapted from Surface-X2-Hackintosh 0009, APSL-2.0):
++ * avoids pixel-by-pixel full-screen redraw on every newline on uncached OLED framebuffers.
++ */
++static void
++gc_next_line(void)
++{
++	extern int boothowto;
++	unsigned int lines = 1;
++
++	if (gc_y < gc_scrreg_bottom - 1) {
++		gc_y++;
++		return;
++	}
++	if (gc_scrreg_top == 0 && gc_scrreg_bottom == vinfo.v_rows && vinfo.v_rows >= 16 && !(boothowto & 0x2 /* RB_SINGLE */)) {
++		lines = vinfo.v_rows / 4;
++	}
++	gc_scroll_up((int)lines, gc_scrreg_top, gc_scrreg_bottom);
++	gc_y = gc_scrreg_bottom - lines;
++}
++
+ static void
+ gc_putc_normal(unsigned char ch)
+ {
+@@ -888,12 +909,7 @@
+ 	case 0x0b:
+ 	case 0x0c:
+ 	case '\n':              /* Line feed		 */
+-		if (gc_y >= gc_scrreg_bottom - 1) {
+-			gc_scroll_up(1, gc_scrreg_top, gc_scrreg_bottom);
+-			gc_y = gc_scrreg_bottom - 1;
+-		} else {
+-			gc_y++;
+-		}
++		gc_next_line();
+ 		break;
+ 	case '\r':              /* Carriage return	 */
+ 		gc_x = 0;
+@@ -917,12 +933,7 @@
+ 		if (ch >= ' ') {
+ 			if (gc_hanging_cursor) {
+ 				gc_x = 0;
+-				if (gc_y >= gc_scrreg_bottom - 1) {
+-					gc_scroll_up(1, gc_scrreg_top, gc_scrreg_bottom);
+-					gc_y = gc_scrreg_bottom - 1;
+-				} else {
+-					gc_y++;
+-				}
++				gc_next_line();
+ 				gc_hanging_cursor = 0;
+ 			}
+ 			gc_paint_char(gc_x, gc_y, (ch >= 0x60 && ch <= 0x7f) ? ch + gc_charset[gc_charset_select]
+@@ -1235,9 +1246,8 @@
+ 	if (gc_initialized && gc_enabled) {
+ 		VCPUTC_LOCK_LOCK();
+ 		if (gc_enabled) {
+-			gc_hide_cursor(gc_x, gc_y);
++			/* Adapted from Surface-X2-Hackintosh 0028 (APSL-2.0): skip cursor redraw during boot */
+ 			gc_putchar(c);
+-			gc_show_cursor(gc_x, gc_y);
+ 		}
+ #if SCHED_HYGIENE_DEBUG
+ 		abandon_preemption_disable_measurement();
+@@ -1592,17 +1602,25 @@
+ 	    (xx * ISO_CHAR_WIDTH * 4));
+ 
+ 	if (!attrs) {
++		/* Adapted from Surface-X2-Hackintosh 0028 (APSL-2.0): 8 pixels in two 128-bit stores */
+ 		for (i = 0; i < ISO_CHAR_HEIGHT; i++) {         /* No attrs ? FLY ! */
+-			uint32_t *store = where;
++			uint32_t pixels[8] __attribute__((aligned(16)));
++			bool same = theCharPrevious != NULL;
+ 			int x;
+ 			for (x = 0; x < 8; x++) {
+-				uint32_t val = *theChar++;
+-				if (theCharPrevious == NULL || val != *theCharPrevious++) {
+-					val = (vc_color_back & ~val) | (vc_color_fore & val);
+-					*store++ = val;
+-				} else {
+-					store++;
+-				}
++				const uint32_t val = theChar[x];
++				if (same && val != theCharPrevious[x]) {
++					same = false;
++				}
++				pixels[x] = (vc_color_back & ~val) | (vc_color_fore & val);
++			}
++			if (!same) {
++				((volatile __uint128_t *)(void *)where)[0] = ((const __uint128_t *)(const void *)pixels)[0];
++				((volatile __uint128_t *)(void *)where)[1] = ((const __uint128_t *)(const void *)pixels)[1];
++			}
++			theChar += 8;
++			if (theCharPrevious != NULL) {
++				theCharPrevious += 8;
+ 			}
+ 
+ 			where = (uint32_t *)(((unsigned char*)where) + vinfo.v_rowbytes);

@@ -62,3 +62,7 @@
 0062-x1e-s2idle-cpu-off-stuck-diag.patch
 0063-x1e-early-gate-switchable-idle.patch
 0064-x1e-shutdown-stackshot-race.patch
+0065-x1e-vc-jump-scroll-and-fast-glyph.patch
+0066-x1e-cs-native4k-parallel.patch
+0067-x1e-cs-native4k-lazy-on-use.patch
+0068-x1e-cs-native4k-block-aligned-read.patch
