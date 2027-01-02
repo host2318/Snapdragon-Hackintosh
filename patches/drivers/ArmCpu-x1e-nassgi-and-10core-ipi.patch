@@ -1,0 +1,59 @@
+--- a/ArmCpu/ArmCpu.cpp
++++ b/ArmCpu/ArmCpu.cpp
+@@ -90,7 +90,7 @@
+ // Redistributor ISENABLER0: SGIs 0..15 (only SGI 0 is used by the kernel; the others let the self-SGI probe tell which INTIDs the GIC accepts) and PPI 27.
+ static const uint32_t kSgiPpiEnable = 0xffffU | (1U << 27);
+ 
+-static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
++static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1019 stand for 'IPI to logical core 0..11'
+ 
+ static uint32_t read32 (uintptr_t base, unsigned offset)
+ {
+@@ -265,7 +265,10 @@
+   uint32_t ctl = read32 (dist, 0);
+   write32 (dist, 0, ctl & ~3U);
+   if (!waitClear (dist, 0, 1U << 31)) { return false; }
+-  write32 (dist, 0, (ctl & ~3U) | 16U);
++  uint32_t nextCtl = (ctl & ~3U) | 16U;
++  /* GICv4.1 (e.g. X1E/X1P): match Linux by setting GICD_CTLR.nASSGIreq when TYPER2.nASSGIcap=1. */
++  if ((read32 (dist, 0x00c) & (1U << 8)) != 0U) { nextCtl |= (1U << 8); }
++  write32 (dist, 0, nextCtl);
+   if (!waitClear (dist, 0, 1U << 31)) { return false; }
+   unsigned interrupts = ((read32 (dist, 4) & 31) + 1) * 32;
+   for (unsigned id = 32; id < interrupts && id < 1020; id += 32) {
+@@ -569,19 +572,19 @@
+     if(diagnosePower && ++drained>128)panic("ArmCpu: IRQ drain exceeds 128 id=%llx timer=%llu IPI=%llu",id,armcpu_timer_interrupts,armcpu_ipi_interrupts);
+     if ((id & 0xffffff) == 27) {
+       armcpu_timer_interrupts = armcpu_timer_interrupts + 1;
+-      armcpu_core_timer[logicalId & 7] = armcpu_core_timer[logicalId & 7] + 1;
++      if (logicalId < ARMCPU_SMP_SLOTS) { armcpu_core_timer[logicalId] = armcpu_core_timer[logicalId] + 1; }
+       armcpu_irq_phase=2;
+       rtclock_intr (0);
+       armcpu_irq_phase=3;
+     } else if ((id & 0xffffff) == 0) {
+       armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
+-      armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
++      if (logicalId < ARMCPU_SMP_SLOTS) { armcpu_core_sgi[logicalId] = armcpu_core_sgi[logicalId] + 1; }
+       armcpu_irq_phase=4;
+       if (ipi_handler != nullptr) { ipi_handler (); }
+       armcpu_irq_phase=5;
+     } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + ARMCPU_SMP_SLOTS) {
+       armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
+-      armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
++      if (logicalId < ARMCPU_SMP_SLOTS) { armcpu_core_sgi[logicalId] = armcpu_core_sgi[logicalId] + 1; }
+       armcpu_irq_phase = 4;
+       if (ipi_handler != nullptr) { ipi_handler (); }
+       armcpu_irq_phase = 5;
+@@ -619,7 +622,11 @@
+   uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) |
+                  ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
+   armcpu_ipi_sent = armcpu_ipi_sent + 1;
+-  if (gSpiIpi) { spiIpiSend (gDist, peer->logicalId & 7); return; }
++  if (gSpiIpi) {
++    if (peer->logicalId >= ARMCPU_SMP_SLOTS) { panic ("ArmCpu: unsupported SPI IPI logicalId"); }
++    spiIpiSend (gDist, peer->logicalId);
++    return;
++  }
+   __asm__ volatile ("dsb ishst; msr icc_sgi1r_el1, %0; isb" :: "r" (sgi) : "memory");
+ }
+ 

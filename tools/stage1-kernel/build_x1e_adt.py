@@ -522,6 +522,13 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
             ("mlb-serial-number", cstr(mlb_serial)),
             ("regulatory-model-number", cstr(ident.get("regulatory", "A3112"))),
             ("secure-root-prefix", cstr("md")),
+            # DarwinBoot overwrites both 8-byte placeholders at runtime from the UEFI clock
+            # (gRT->GetTime, still live before ExitBootServices): "x1e-boot-time" is seconds
+            # since 1970-01-01 UTC, "x1e-boot-raw" the packed EFI_TIME for kernel logs.
+            # ArmDTPlatform::getGMTTimeOfDay reads x1e-boot-time so clock_initialize_calendar()
+            # starts the kernel on the real date instead of 1970.
+            ("x1e-boot-time", u64(0)),
+            ("x1e-boot-raw", u64(0)),
         ],
         children=[
             chosen_node,

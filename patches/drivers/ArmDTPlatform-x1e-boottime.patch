@@ -1,0 +1,56 @@
+--- a/ArmDTPlatform/ArmDTPlatform.cpp
++++ b/ArmDTPlatform/ArmDTPlatform.cpp
+@@ -24,6 +24,7 @@
+ #include <libkern/c++/OSIterator.h>
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSSymbol.h>
++#include <kern/clock.h>
+ #include <pexpert/pexpert.h>
+ 
+ // Observation counters describe actual published nubs, not started drivers.
+@@ -49,6 +50,8 @@
+   long getGMTTimeOfDay (void) override;
+ private:
+   IOMemoryMap *fRTC = nullptr;
++  long fBootEpoch = 0;
++  uint64_t fBootRaw = 0;
+   IOMemoryMap *fBatteryMap = nullptr;
+   DroidVMGoldfishBattery *fBattery = nullptr;
+   bool hasNVRAMProxy (IOService *provider);
+@@ -388,6 +391,14 @@
+ 
+ long ArmDTPlatform::getGMTTimeOfDay (void)
+ {
++  // DarwinBoot fills the root property x1e-boot-time from the UEFI clock (gRT->GetTime) right
++  // before ExitBootServices; there is no RTC node this driver can read before
++  // IOKitInitializeTime() calls clock_initialize_calendar().
++  if (fBootEpoch > 1577836800L) {
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds (mach_absolute_time (), &ns);
++    return fBootEpoch + (long) (ns / 1000000000ULL);
++  }
+   if (fRTC == nullptr) { return IODTPlatformExpert::getGMTTimeOfDay (); }
+   uint32_t seconds;
+   const uintptr_t address = fRTC->getVirtualAddress ();
+@@ -549,6 +560,21 @@
+     IOLog ("ArmDTPlatform: /chosen does not supply a usable CHRP NVRAM proxy\n");
+     return false;
+   }
++  {
++    OSData *bootTime = OSDynamicCast (OSData, provider->getProperty ("x1e-boot-time"));
++    if (bootTime != nullptr && bootTime->getLength () == sizeof (uint64_t)) {
++      uint64_t epoch = 0;
++      memcpy (&epoch, bootTime->getBytesNoCopy (), sizeof (epoch));
++      fBootEpoch = (long) epoch;
++      OSData *bootRaw = OSDynamicCast (OSData, provider->getProperty ("x1e-boot-raw"));
++      if (bootRaw != nullptr && bootRaw->getLength () == sizeof (uint64_t)) {
++        memcpy (&fBootRaw, bootRaw->getBytesNoCopy (), sizeof (fBootRaw));
++      }
++      IOLog ("ArmDTPlatform: x1e-boot-time %ld raw 0x%llx\n", fBootEpoch, (unsigned long long) fBootRaw);
++    } else {
++      IOLog ("ArmDTPlatform: x1e-boot-time property absent; boot clock falls back\n");
++    }
++  }
+   unsigned platformStage = 0;
+   PE_parse_boot_argn ("sheng-platform-stage", &platformStage, sizeof (platformStage));
+   if (platformStage == 1) {

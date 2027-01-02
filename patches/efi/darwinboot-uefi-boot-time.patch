@@ -1,0 +1,132 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -6,6 +6,7 @@
+ #include <Library/DebugLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
+ #include <Library/PrintLib.h>
+ #include <Library/UefiLib.h>
+ #include <Guid/HobList.h>
+@@ -757,6 +758,113 @@
+       EFI_ERROR (BlockIo->ReadBlocks (BlockIo, BlockIo->Media->MediaId, BlockIo->Media->LastBlock, sizeof (Sector), Sector)) ||
+       (CompareMem (Sector, (CONST VOID *)(UINTN)(Start + Size - sizeof (Sector)), sizeof (Sector)) != 0)) { return; }
+   Inputs[DARWIN_INPUT_PAYLOAD_DISK].State |= DARWIN_INPUT_VERIFIED;
++}
++
++// x1e-boot-time: ArmDTPlatform::getGMTTimeOfDay has no hardware RTC it can read on this board, so
++// the kernel calendar used to start at epoch 0 (1970) and userspace ran on a 1970 clock until NTP
++// answered. DarwinBoot asks the firmware for its clock (gRT->GetTime) while runtime services are
++// still alive and fills the two 8-byte placeholders build_x1e_adt.py leaves in the root of the
++// device tree: "x1e-boot-time" (seconds since 1970-01-01 UTC) and "x1e-boot-raw" (raw EFI_TIME).
++#define X1E_BOOT_TIME_KEY  "x1e-boot-time"
++#define X1E_BOOT_RAW_KEY   "x1e-boot-raw"
++
++STATIC
++UINTN
++X1eAdtPropertyData (
++  IN CONST UINT8 *Tree,
++  IN UINTN        Size,
++  IN CONST CHAR8 *Key
++  )
++{
++  UINTN   KeyLength;
++  UINTN   Index;
++  UINTN   Pad;
++  BOOLEAN ZeroTail;
++
++  KeyLength = AsciiStrLen (Key) + 1;
++  if ((Tree == NULL) || (Size < 36) || (KeyLength > 32)) { return MAX_UINTN; }
++  for (Index = 0; Index + 36 <= Size; Index++) {
++    if ((Tree[Index] != (UINT8)Key[0]) || (CompareMem (Tree + Index, Key, KeyLength) != 0)) { continue; }
++    // A property name occupies 32 zero-padded bytes followed by a 4-byte little-endian length.
++    ZeroTail = TRUE;
++    for (Pad = KeyLength; Pad < 32; Pad++) {
++      if (Tree[Index + Pad] != 0) { ZeroTail = FALSE; break; }
++    }
++    if (ZeroTail && (ReadUnaligned32 ((CONST UINT32 *)(Tree + Index + 32)) == 8)) { return Index + 36; }
++  }
++  return MAX_UINTN;
++}
++
++STATIC
++VOID
++X1eFillBootTime (
++  IN UINT8 *Tree,
++  IN UINTN  Size
++  )
++{
++  EFI_TIME   Time;
++  EFI_STATUS Status;
++  UINTN      TimeOffset;
++  UINTN      RawOffset;
++  UINT16     Year;
++  UINT8      Month;
++  UINT8      Day;
++  UINT8      Hour;
++  UINT8      Minute;
++  UINT8      Second;
++  INT64      Y;
++  INT64      Era;
++  UINTN      Yoe;
++  UINTN      Doy;
++  UINTN      Doe;
++  UINT64     Days;
++  INT64      Secs;
++  UINT64     Raw;
++
++  TimeOffset = X1eAdtPropertyData (Tree, Size, X1E_BOOT_TIME_KEY);
++  if (TimeOffset == MAX_UINTN) { return; }
++  RawOffset = X1eAdtPropertyData (Tree, Size, X1E_BOOT_RAW_KEY);
++  ZeroMem (&Time, sizeof (Time));
++  Status = gRT->GetTime (&Time, NULL);
++  if (EFI_ERROR (Status) || (Time.Year < 2000) || (Time.Year > 2200) ||
++      (Time.Month < 1) || (Time.Month > 12) || (Time.Day < 1) || (Time.Day > 31) ||
++      (Time.Hour > 23) || (Time.Minute > 59) || (Time.Second > 59)) {
++    Print (L"DARWINBOOT: UEFI time unavailable (status %r), boot epoch left 0\n", Status);
++    return;
++  }
++  Year   = Time.Year;
++  Month  = Time.Month;
++  Day    = Time.Day;
++  Hour   = Time.Hour;
++  Minute = Time.Minute;
++  Second = Time.Second;
++  // Days since 1970-01-01 from the proleptic Gregorian calendar (Hinnant's days_from_civil).
++  Y    = (INT64)Year - ((Month <= 2) ? 1 : 0);
++  Era  = ((Y >= 0) ? Y : (Y - 399)) / 400;
++  Yoe  = (UINTN)(Y - Era * 400);
++  Doy  = (UINTN)((153 * (Month + ((Month > 2) ? -3 : 9)) + 2) / 5 + Day - 1);
++  Doe  = Yoe * 365 + Yoe / 4 - Yoe / 100 + Doy;
++  Days = (UINT64)(Era * 146097 + (INT64)Doe - 719468);
++  Secs = (INT64)(Days * 86400) + (INT64)Hour * 3600 + (INT64)Minute * 60 + (INT64)Second;
++  if ((Time.TimeZone != 0x07FF) && (Time.TimeZone <= 24 * 60)) {
++    // EFI_TIME.TimeZone is minutes east of UTC for the returned local fields.
++    Secs -= (INT64)Time.TimeZone * 60;
++  }
++  if (Secs < 1577836800) {
++    Print (L"DARWINBOOT: UEFI time %04u-%02u-%02u %02u:%02u:%02u tz=0x%x implausible, ignored\n",
++           (UINT32)Year, (UINT32)Month, (UINT32)Day, (UINT32)Hour, (UINT32)Minute, (UINT32)Second, (UINT32)Time.TimeZone);
++    return;
++  }
++  Raw = ((UINT64)(Year & 0xFFF) << 52) | ((UINT64)(Month & 0xF) << 48) | ((UINT64)(Day & 0x1F) << 43) |
++        ((UINT64)(Hour & 0x1F) << 38) | ((UINT64)(Minute & 0x3F) << 32) | ((UINT64)(Second & 0x3F) << 26) |
++        ((UINT64)(Time.TimeZone & 0x7FF) << 12) | ((UINT64)(Time.Daylight & 0x1) << 11);
++  WriteUnaligned64 ((UINT64 *)(Tree + TimeOffset), (UINT64)Secs);
++  if (RawOffset != MAX_UINTN) {
++    WriteUnaligned64 ((UINT64 *)(Tree + RawOffset), Raw);
++  }
++  Print (L"DARWINBOOT: UEFI time %04u-%02u-%02u %02u:%02u:%02u tz=0x%x dl=%u -> boot epoch %ld\n",
++         (UINT32)Year, (UINT32)Month, (UINT32)Day, (UINT32)Hour, (UINT32)Minute, (UINT32)Second,
++         (UINT32)Time.TimeZone, (UINT32)Time.Daylight, Secs);
+ }
+ 
+ STATIC
+@@ -998,6 +1106,7 @@
+   Args->DeviceTreeLength = (UINT32)TreeSize;
+   CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
+   CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
++  X1eFillBootTime ((UINT8 *)(UINTN)TreeAddress, TreeSize);
+   if (Request->Ramdisk != NULL) {
+     if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
+     else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }
