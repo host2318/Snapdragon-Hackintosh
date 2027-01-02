@@ -16,6 +16,7 @@ make_passive_idle(void)
 	in.sync_requested = 0U;
 	in.idle_ps_mode = X1E_AWDL_IDLE_PS_OFF;
 	in.explicit_awdl_active = 0U;
+	in.demand_service_count = 0U;
 	in.active_service_count = 7U; /* typical macOS background sharingd/AirPlay browse TLVs */
 	in.userspace_service_count = 0U;
 	in.infra_airplay_active = 1U;
@@ -52,13 +53,18 @@ main(void)
 	in.idle_ps_mode = X1E_AWDL_IDLE_PS_DEMAND_ONLY;
 	assert(x1e_awdl_policy_want_active(&in) == 0);
 
-	/* Mode 1 immediately wakes on explicit AirDrop/Sidecar demand or sync request */
+	/* Mode 1 immediately wakes on explicit AirDrop/Sidecar demand, sync request, or AirDrop/browse service TLVs
+	 * even while AirPlay Sink Mode (infra_airplay_active=1) is active. */
 	in.explicit_awdl_active = 1U;
 	assert(x1e_awdl_policy_want_active(&in) == 1);
 	in.explicit_awdl_active = 0U;
 	in.sync_requested = 1U;
 	assert(x1e_awdl_policy_want_active(&in) == 1);
 	in.sync_requested = 0U;
+	in.demand_service_count = 3U; /* AirDrop PTR/SRV/TXT or 0x01 browse TLV via IOCTL 120 */
+	assert(x1e_awdl_policy_want_active(&in) == 1);
+	in.demand_service_count = 0U;
+	assert(x1e_awdl_policy_want_active(&in) == 0);
 
 	/* Mode 1 wakes on active advertiser/peer traffic when infra AirPlay isn't suppressing */
 	in.infra_airplay_active = 0U;
@@ -67,9 +73,10 @@ main(void)
 	in.infra_airplay_active = 1U;
 	assert(x1e_awdl_policy_want_active(&in) == 0);
 
-	/* Mode 2 (force-quiet): suppresses even explicit demand until restored */
+	/* Mode 2 (force-quiet): suppresses even explicit and AirDrop-service demand until restored */
 	in = make_passive_idle();
 	in.explicit_awdl_active = 1U;
+	in.demand_service_count = 3U;
 	in.idle_ps_mode = X1E_AWDL_IDLE_PS_FORCE_QUIET;
 	assert(x1e_awdl_policy_want_active(&in) == 0);
 

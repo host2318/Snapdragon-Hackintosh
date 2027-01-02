@@ -1252,10 +1252,35 @@ int main() {
 
     // Flush everything (delete with no data) and clear IOCTL 119: nothing is sent.
     CHECK(svc(B(), 1) == 0);
-    CHECK(s2.active_service_count == 0u);
+    CHECK(s2.active_service_count == 0u && s2.demand_service_count == 0u);
     memset(p119 + 4, 0, 40);
     CHECK(sheng_awdl_handle_ioctl(&s2, &o2, &err, 1, SHENG_A80211_AWDL_SERVICE_PARAMS, &v119, &l119, p119, 44u) == 0);
     CHECK(d2.last_service_tlvs.empty());
+
+    // idle_ps=1 (demand-only) regression: background ARPA/_appsvcprepair/_applicationServicePairing
+    // plus AirPlay Sink Mode (infra=1) must keep awdl0 asleep, whereas AirDrop 0x02 PTR/SRV/TXT
+    // or 0x01 browse TLVs via IOCTL 120 must wake awdl0 immediately and return it to sleep on delete.
+    sheng_awdl_set_idle_ps(&s2, &o2, X1E_AWDL_IDLE_PS_DEMAND_ONLY);
+    {
+      uint8_t sink[SHENG_AWDL_PEER_TRAFFIC_BYTES];
+      build_peer_traffic(sink, "AirPlay Sink Mode", peer_zero, 1u);
+      int32_t sv = 0; uint32_t sl = sizeof(sink);
+      CHECK(sheng_awdl_handle_ioctl(&s2, &o2, &err, 1, SHENG_A80211_AWDL_PEER_TRAFFIC, &sv, &sl, sink, sizeof(sink)) == 0);
+    }
+    CHECK(s2.infra_airplay_active == 1u && s2.sync_enabled == 0u && d2.link_up == 0);
+    CHECK(svc(r_arpa, 0) == 0 && svc(r_app, 0) == 0 && svc(rec(n_pair, 0x0c, v_pair_ptr), 0) == 0);
+    CHECK(s2.active_service_count == 3u && s2.demand_service_count == 0u && s2.sync_enabled == 0u && d2.link_up == 0);
+    // Phone BLE Type 5 -> sharingd -> wifip2pd registers _airdrop._tcp.local (PTR/SRV/TXT) via IOCTL 120:
+    CHECK(svc(r_ptr, 0) == 0 && svc(r_srv, 0) == 0 && svc(r_txt, 0) == 0);
+    CHECK(s2.active_service_count == 6u && s2.demand_service_count == 3u && s2.sync_enabled == 1u && d2.last_enable == 1 && d2.link_up == 1);
+    // Phone closes Share Sheet -> wifip2pd deletes _airdrop._tcp.local -> awdl0 returns to idle PS:
+    CHECK(svc(r_ptr, 1) == 0 && svc(r_srv, 1) == 0 && svc(r_txt, 1) == 0);
+    CHECK(s2.active_service_count == 3u && s2.demand_service_count == 0u && s2.sync_enabled == 0u && d2.last_enable == 0 && d2.link_up == 0);
+    // Finder AirDrop browse (0x01 Service Request) wakes awdl0 and sleeps again on delete:
+    CHECK(svc(r_browse, 0) == 0);
+    CHECK(s2.demand_service_count == 1u && s2.sync_enabled == 1u && d2.link_up == 1);
+    CHECK(svc(r_browse, 1) == 0);
+    CHECK(s2.demand_service_count == 0u && s2.sync_enabled == 0u && d2.link_up == 0);
   }
 
   // x1e-awdl-cc: a pinned country survives beacons, COUNTRY_CODE, channel sequences and master channels from macOS.
