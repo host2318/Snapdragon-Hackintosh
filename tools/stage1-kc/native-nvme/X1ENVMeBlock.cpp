@@ -67,7 +67,7 @@ extern "C" void x1e_klog_flush_now(void);
 // be chased remotely. Keep the code compiled but off; the I/O path falls back to the upstream
 // synchronous engine (single command in flight) while keeping the cache-inhibited SQ/CQ polling.
 #ifndef X1E_NVME_ASYNC
-#define X1E_NVME_ASYNC 0
+#define X1E_NVME_ASYNC 1
 #endif
 
 namespace {
@@ -1207,12 +1207,6 @@ X1ENVMeBlock::pollerLoop()
         bool csts_fatal = false;
         unsigned harvested = 0;
         for (;;) {
-            const uint32_t csts = bar_.r32(kCSTS);
-            if (csts == 0xffffffffu || (csts & kCSTS_CFS)) {
-                IOLog("[x1e-nvme] controller fatal in poller (CSTS=0x%08x)\n", csts);
-                csts_fatal = true;
-                break;
-            }
             outstanding = __atomic_load_n(&outstanding_, __ATOMIC_ACQUIRE);
             if (!outstanding) {
                 break;
@@ -1221,7 +1215,15 @@ X1ENVMeBlock::pollerLoop()
             volatile CQE *cq = cq_mem(io_);
             const uint16_t st = cq[io_.head].status;
             if ((st & 1u) != io_.phase) {
+                const uint32_t csts = bar_.r32(kCSTS);
+                if (csts == 0xffffffffu || (csts & kCSTS_CFS)) {
+                    IOLog("[x1e-nvme] controller fatal in poller (CSTS=0x%08x)\n", csts);
+                    csts_fatal = true;
+                }
                 break;
+            }
+            if (__atomic_sub_fetch(&outstanding_, 1, __ATOMIC_RELEASE) < 0) {
+                __atomic_store_n(&outstanding_, 0, __ATOMIC_RELEASE);
             }
             const uint16_t nvme_st = (st >> 1) & 0x7fff;
             const uint16_t cid = cq[io_.head].cid;
@@ -1256,16 +1258,17 @@ X1ENVMeBlock::pollerLoop()
             } else if (__atomic_load_n(&ctx->err, __ATOMIC_ACQUIRE) == kIOReturnSuccess) {
                 __atomic_store_n(&ctx->err, kIOReturnIOError, __ATOMIC_RELEASE);
             }
-            ctx->pending = __atomic_sub_fetch(&ctx->pending, 1, __ATOMIC_ACQ_REL);
+            const int32_t rem_pending = __atomic_sub_fetch(&ctx->pending, 1, __ATOMIC_ACQ_REL);
             {
                 IOLockLock(slot_lock_);
                 s.ctx = nullptr;
                 s.in_use = false;
+                s.abandoned = false;
                 s.gen++;
-                IOLockWakeup(slot_lock_, &slots_[0].in_use, true);
+                IOLockWakeup(slot_lock_, &slots_[0].in_use, false);
                 IOLockUnlock(slot_lock_);
             }
-            if (ctx->pending == 0) {
+            if (rem_pending == 0) {
                 finish_ctx(ctx);
             }
             harvested++;
@@ -1300,7 +1303,7 @@ X1ENVMeBlock::pollerLoop()
         if (__atomic_load_n(&outstanding_, __ATOMIC_ACQUIRE) == 0) {
             IOLockWakeup(poller_lock_, this, true);
         } else if (!harvested) {
-            IODelay(20);
+            IODelay(2);
         }
     }
 }
@@ -1511,6 +1514,7 @@ X1ENVMeBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 
         s->nblks = chunk;
         s->lba = cur_lba;
         s->is_write = write;
+        s->abandoned = false;
         s->deadline = uptime_add_ms(kAsyncTimeoutMs);
         bool ok = true;
         if (write) {
@@ -1523,10 +1527,14 @@ X1ENVMeBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 
         }
         if (ok) {
             IOLockLock(sub_lock_);
-            __atomic_add_fetch(&outstanding_, 1, __ATOMIC_RELEASE);
+            const int32_t prev_out = __atomic_fetch_add(&outstanding_, 1, __ATOMIC_RELEASE);
             submit_chunk_locked(*s);
-            IOLockWakeup(poller_lock_, this, false);
             IOLockUnlock(sub_lock_);
+            if (prev_out == 0) {
+                IOLockLock(poller_lock_);
+                IOLockWakeup(poller_lock_, this, false);
+                IOLockUnlock(poller_lock_);
+            }
             if (__atomic_load_n(&async_logged_, __ATOMIC_ACQUIRE) == 0) {
                 __atomic_store_n(&async_logged_, 1, __ATOMIC_RELEASE);
                 IOLog("[x1e-nvme] async path active\n");
