@@ -86,10 +86,15 @@ constexpr uint16_t kSyncCQID = 2;                   // sync queue completion —
                                                     // poll, so the odd-CQ interrupt convention is moot.
 constexpr unsigned kSyncEntries = 8;
 constexpr IOByteCount kPageSize = 4096;
-constexpr IOByteCount kBounceBytes = 256 * 1024;    // 32 contiguous 4 KiB pages per NVMe read
-constexpr unsigned kAsyncSlots = 16;                // max commands in flight on the async queue
+constexpr IOByteCount kBounceBytes = 256 * 1024;    // 64 contiguous 4 KiB pages per NVMe read
+constexpr unsigned kMaxPrpPages = (unsigned)(kBounceBytes / kPageSize);
+constexpr unsigned kAsyncSlots = 32;                // max commands in flight on the async queue (SQ/CQ holds 63)
+constexpr unsigned kSlotBits = 5;                   // 32 slots -> 5 bits; remaining 11 bits for generation guard
+constexpr unsigned kSlotMask = kAsyncSlots - 1u;
+constexpr uint32_t kGenMask = (1u << (16u - kSlotBits)) - 1u;
 constexpr uint32_t kAsyncTimeoutMs = 15000;         // per-command watchdog (poller)
 static_assert((kAsyncSlots & (kAsyncSlots - 1)) == 0, "kAsyncSlots must be a power of two (cid packing)");
+static_assert((1u << kSlotBits) == kAsyncSlots, "kSlotBits must match kAsyncSlots");
 
 // NVMe controller registers (NVMe Base Spec)
 constexpr uint32_t kCAP = 0x00, kCC = 0x14, kCSTS = 0x1c;
@@ -362,12 +367,15 @@ private:
         uint32_t nblks = 0;
         uint64_t lba = 0;
         bool is_write = false;
+        bool zero_copy = false;                    // read-only zero-copy fast path (caller physical pages)
+        uint32_t zc_pages = 0;                     // number of 4 KiB pages in zc_prp_ slot slice
         bool in_use = false;
         bool abandoned = false;
         uint32_t gen = 0;                          // increments on every free; guards late CQE reuse
         uint64_t deadline = 0;                     // watchdog (uptime)
     };
     Slot slots_[kAsyncSlots] = {};
+    uint64_t *zc_prp_ = nullptr;                   // [kAsyncSlots * kMaxPrpPages] validated PAs (heap, keeps object <16 KiB)
     int32_t outstanding_ = 0;                      // chunks in flight on qid1
     CmdCtx *done_list_ = nullptr, *done_tail_ = nullptr;
     IOLock *slot_lock_ = nullptr;                  // guards slots_ in_use/abandoned + free wakeup
@@ -380,7 +388,13 @@ private:
     bool async_active_ = false;
     bool slots_ok_ = true;
     int32_t async_logged_ = 0;
+    int32_t zc_logged_ = 0;
+    int32_t zcw_logged_ = 0;
     int32_t async_fallbacks_ = 0;
+    uint64_t zc_read_hits_ = 0;
+    uint64_t zc_read_fallbacks_ = 0;
+    uint64_t zc_write_hits_ = 0;
+    uint64_t zc_write_fallbacks_ = 0;
     uint32_t dbg_rw_count_ = 0;   // V9: external I/O request counter (was V7 first-8 gate)
     uint64_t io_blocked_total_ = 0;  // V9: every out-of-whitelist write chunk
     uint64_t io_err_total_ = 0;      // V9: every failed chunk
@@ -754,6 +768,12 @@ X1ENVMeBlock::adopt_controller()
         }
     }
     slots_ok_ = slots_ok;
+    if (slots_ok_) {
+        zc_prp_ = (uint64_t *)IOMallocData(sizeof(uint64_t) * kAsyncSlots * kMaxPrpPages);
+        if (zc_prp_) {
+            bzero(zc_prp_, sizeof(uint64_t) * kAsyncSlots * kMaxPrpPages);
+        }
+    }
     // Poll the async + sync rings through cache-inhibited mappings: kills the per-iteration
     // IOFlushProcessorCache that dominated 4 KiB writeback cost. Falls back to flushes on failure.
     io_.sq.map_uncached();
@@ -1117,8 +1137,10 @@ X1ENVMeBlock::abandon_slot_locked(unsigned idx, int32_t err)
         }
     }
     s.ctx = nullptr;
+    s.zero_copy = false;
+    s.zc_pages = 0;
     s.in_use = false;
-    s.gen = (s.gen + 1u) & 0x0fffu;
+    s.gen = (s.gen + 1u) & kGenMask;
     IOLockWakeup(slot_lock_, &slots_[0].in_use, true);
 }
 
@@ -1126,24 +1148,42 @@ void
 X1ENVMeBlock::submit_chunk_locked(Slot &s)
 {
     const unsigned idx = (unsigned)(&s - slots_);
-    const unsigned pages = (unsigned)((s.nblks * block_size_ + kPageSize - 1) / kPageSize);
-    // cid = slot index (4 bits) | generation (12 bits): a late completion of an abandoned slot
+    const unsigned pages = s.zero_copy
+        ? s.zc_pages
+        : (unsigned)((s.nblks * block_size_ + kPageSize - 1) / kPageSize);
+    // cid = slot index (kSlotBits) | generation (remaining bits): a late completion of an abandoned slot
     // can never be misattributed to a reused slot.
-    const uint16_t cid = (uint16_t)((s.gen & 0x0fffu) << 4 | idx);
+    const uint16_t cid = (uint16_t)(((s.gen & kGenMask) << kSlotBits) | (idx & kSlotMask));
     SQE c = {};
     c.cdw0 = (s.is_write ? 0x01u : 0x02u) | ((uint32_t)cid << 16);
     c.nsid = 1;
-    c.prp1 = s.bounce.pa;
-    if (pages == 2) {
-        c.prp2 = s.bounce.pa + kPageSize;
-    } else if (pages > 2) {
-        uint64_t *prp = static_cast<uint64_t *>(s.prp.va);
-        for (unsigned i = 1; i < pages; i++) {
-            prp[i - 1] = s.bounce.pa + (uint64_t)i * kPageSize;
+    if (s.zero_copy && zc_prp_) {
+        const uint64_t *prp_src = &zc_prp_[idx * kMaxPrpPages];
+        c.prp1 = prp_src[0];
+        if (pages == 2) {
+            c.prp2 = prp_src[1];
+        } else if (pages > 2) {
+            uint64_t *prp = static_cast<uint64_t *>(s.prp.va);
+            for (unsigned i = 1; i < pages; i++) {
+                prp[i - 1] = prp_src[i];
+            }
+            IOFlushProcessorCache(kernel_task, (IOVirtualAddress)s.prp.va, (pages - 1) * sizeof(uint64_t));
+            __builtin_arm_dsb(0xf);
+            c.prp2 = s.prp.pa;
         }
-        IOFlushProcessorCache(kernel_task, (IOVirtualAddress)s.prp.va, (pages - 1) * sizeof(uint64_t));
-        __builtin_arm_dsb(0xf);
-        c.prp2 = s.prp.pa;
+    } else {
+        c.prp1 = s.bounce.pa;
+        if (pages == 2) {
+            c.prp2 = s.bounce.pa + kPageSize;
+        } else if (pages > 2) {
+            uint64_t *prp = static_cast<uint64_t *>(s.prp.va);
+            for (unsigned i = 1; i < pages; i++) {
+                prp[i - 1] = s.bounce.pa + (uint64_t)i * kPageSize;
+            }
+            IOFlushProcessorCache(kernel_task, (IOVirtualAddress)s.prp.va, (pages - 1) * sizeof(uint64_t));
+            __builtin_arm_dsb(0xf);
+            c.prp2 = s.prp.pa;
+        }
     }
     c.cdw10 = (uint32_t)s.lba;
     c.cdw11 = (uint32_t)(s.lba >> 32);
@@ -1215,6 +1255,7 @@ X1ENVMeBlock::completerMain(void *arg, wait_result_t)
 void
 X1ENVMeBlock::pollerLoop()
 {
+    uint64_t next_watchdog = uptime_add_ms(100);
     for (;;) {
         int32_t outstanding = __atomic_load_n(&outstanding_, __ATOMIC_ACQUIRE);
         if (!outstanding) {
@@ -1229,6 +1270,7 @@ X1ENVMeBlock::pollerLoop()
         }
 
         bool csts_fatal = false;
+        bool cq_dirty = false;
         unsigned harvested = 0;
         for (;;) {
             outstanding = __atomic_load_n(&outstanding_, __ATOMIC_ACQUIRE);
@@ -1257,10 +1299,11 @@ X1ENVMeBlock::pollerLoop()
             if (io_.head == 0) {
                 io_.phase ^= 1;
             }
-            bar_.w32(doorbell(io_.qid, true), io_.head);
+            cq_dirty = true;
+            // CQ doorbell is batched once after the inner harvest loop to reduce MMIO writes at high QD.
 
-            const unsigned idx = cid & (kAsyncSlots - 1);
-            const uint32_t gen = (uint32_t)(cid >> 4) & 0x0fffu;
+            const unsigned idx = cid & kSlotMask;
+            const uint32_t gen = (uint32_t)(cid >> kSlotBits) & kGenMask;
             Slot &s = slots_[idx];
             CmdCtx *ctx = nullptr;
             IOByteCount bytes = 0;
@@ -1271,7 +1314,7 @@ X1ENVMeBlock::pollerLoop()
             s_gen_snap = s.gen;
             s_in_use_snap = s.in_use;
             s_aband_snap = s.abandoned;
-            if ((s.gen & 0x0fffu) == gen && s.in_use && !s.abandoned && s.ctx != nullptr) {
+            if ((s.gen & kGenMask) == gen && s.in_use && !s.abandoned && s.ctx != nullptr) {
                 ctx = s.ctx;
                 bytes = (IOByteCount)s.nblks * block_size_;
                 slot_ok = true;
@@ -1284,13 +1327,18 @@ X1ENVMeBlock::pollerLoop()
             }
             const int32_t stx = nvme_st ? kIOReturnIOError : kIOReturnSuccess;
             if (!stx && !s.is_write) {
-                IOFlushProcessorCache(kernel_task, (IOVirtualAddress)s.bounce.va, bytes);
-                __builtin_arm_dsb(0xf);
-                if (ctx->md->writeBytes(s.offset, s.bounce.va, bytes) == bytes) {
+                if (s.zero_copy) {
                     read_ops_++;
                     ctx->done_bytes += bytes;
-                } else if (__atomic_load_n(&ctx->err, __ATOMIC_ACQUIRE) == kIOReturnSuccess) {
-                    __atomic_store_n(&ctx->err, kIOReturnIOError, __ATOMIC_RELEASE);
+                } else {
+                    IOFlushProcessorCache(kernel_task, (IOVirtualAddress)s.bounce.va, bytes);
+                    __builtin_arm_dsb(0xf);
+                    if (ctx->md->writeBytes(s.offset, s.bounce.va, bytes) == bytes) {
+                        read_ops_++;
+                        ctx->done_bytes += bytes;
+                    } else if (__atomic_load_n(&ctx->err, __ATOMIC_ACQUIRE) == kIOReturnSuccess) {
+                        __atomic_store_n(&ctx->err, kIOReturnIOError, __ATOMIC_RELEASE);
+                    }
                 }
             } else if (!stx) {
                 write_ops_++;
@@ -1302,9 +1350,11 @@ X1ENVMeBlock::pollerLoop()
             {
                 IOLockLock(slot_lock_);
                 s.ctx = nullptr;
+                s.zero_copy = false;
+                s.zc_pages = 0;
                 s.in_use = false;
                 s.abandoned = false;
-                s.gen = (s.gen + 1u) & 0x0fffu;
+                s.gen = (s.gen + 1u) & kGenMask;
                 IOLockWakeup(slot_lock_, &slots_[0].in_use, false);
                 IOLockUnlock(slot_lock_);
             }
@@ -1314,6 +1364,10 @@ X1ENVMeBlock::pollerLoop()
             harvested++;
         }
 
+        if (cq_dirty) {
+            bar_.w32(doorbell(io_.qid, true), io_.head);
+        }
+
         if (csts_fatal) {
             IOLockLock(slot_lock_);
             for (unsigned i = 0; i < kAsyncSlots; i++) {
@@ -1321,8 +1375,9 @@ X1ENVMeBlock::pollerLoop()
             }
             IOLockUnlock(slot_lock_);
             __atomic_store_n(&outstanding_, 0, __ATOMIC_RELEASE);
-        } else {
-            // Watchdog: abandon commands stuck far beyond the controller timeout.
+        } else if (uptime_past(next_watchdog)) {
+            // Watchdog: rate-limited to 100ms so we never hammer slot_lock_ in the 2us poll loop.
+            next_watchdog = uptime_add_ms(100);
             bool abandoned_any = false;
             IOLockLock(slot_lock_);
             for (unsigned i = 0; i < kAsyncSlots; i++) {
@@ -1343,7 +1398,9 @@ X1ENVMeBlock::pollerLoop()
         }
 
         if (__atomic_load_n(&outstanding_, __ATOMIC_ACQUIRE) == 0) {
+            IOLockLock(poller_lock_);
             IOLockWakeup(poller_lock_, this, true);
+            IOLockUnlock(poller_lock_);
         } else if (!harvested) {
             IODelay(2);
         }
@@ -1354,24 +1411,25 @@ void
 X1ENVMeBlock::completerLoop()
 {
     for (;;) {
-        CmdCtx *ctx = nullptr;
+        CmdCtx *batch = nullptr;
         IOLockLock(done_lock_);
-        ctx = done_list_;
-        if (!ctx) {
+        batch = done_list_;
+        if (!batch) {
             // V9 FIX: sleep on the SAME event finish_ctx wakes (IOLockWakeup(done_lock_, &done_list_)).
             // Sleeping on `this` made every wakeup a no-op, so each completion was only observed at
             // the deadline — 1 IOPS crawl (v9 trace: 1.5ms reads delivered at 1.000s intervals).
             IOLockSleepDeadline(done_lock_, &done_list_, uptime_add_ms(100), THREAD_UNINT);
-            ctx = done_list_;
+            batch = done_list_;
         }
-        if (ctx) {
-            done_list_ = ctx->next;
-            if (!done_list_) {
-                done_tail_ = nullptr;
-            }
+        if (batch) {
+            done_list_ = nullptr;
+            done_tail_ = nullptr;
         }
         IOLockUnlock(done_lock_);
-        if (ctx) {
+        while (batch) {
+            CmdCtx *ctx = batch;
+            batch = ctx->next;
+            ctx->next = nullptr;
             const IOReturn status = (IOReturn)__atomic_load_n(&ctx->err, __ATOMIC_ACQUIRE);
             const UInt64 bytes = ctx->done_bytes;
             ctx->md->complete();
@@ -1389,6 +1447,79 @@ static bool nvme_trace_enabled()
         cached = (PE_parse_boot_argn("x1e-nvme-trace", &v, sizeof(v)) && v != 0) ? 1 : 0;
     }
     return cached != 0;
+}
+
+// Runtime toggle for the read-only zero-copy fast path: enabled by default, pass x1e-nvme-zc=0
+// to force all reads through bounce_ for A/B consistency and fio benchmarking on the same kernel.
+static bool nvme_zc_enabled()
+{
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        uint32_t v = 1;
+        if (PE_parse_boot_argn("x1e-nvme-zc", &v, sizeof(v))) {
+            cached = (v != 0) ? 1 : 0;
+        } else {
+            cached = 1;
+        }
+    }
+    return cached != 0;
+}
+
+// Runtime toggle for the write zero-copy fast path: enabled by default, pass x1e-nvme-zcw=0
+// to force all writes through bounce_ for A/B consistency and fio benchmarking on the same kernel.
+static bool nvme_zcw_enabled()
+{
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        uint32_t v = 1;
+        if (PE_parse_boot_argn("x1e-nvme-zcw", &v, sizeof(v))) {
+            cached = (v != 0) ? 1 : 0;
+        } else {
+            cached = 1;
+        }
+    }
+    return cached != 0;
+}
+
+// Validate strict 4 KiB alignment on every physical segment of a chunk (<= 64 pages / 256 KiB).
+// Returns false on any violation so the caller immediately falls back to bounce_.
+static bool build_zc_prps(IOMemoryDescriptor *md, IOByteCount off, IOByteCount bytes,
+                          uint64_t *prp_out, uint32_t &pages_out)
+{
+    if ((off & 0xfffu) != 0 || (bytes & 0xfffu) != 0 || bytes < kPageSize || bytes > kBounceBytes) {
+        return false;
+    }
+    IOByteCount rem = bytes;
+    IOByteCount cur_off = off;
+    uint32_t count = 0;
+    while (rem > 0) {
+        IOByteCount seg_len = 0;
+        const addr64_t seg_pa = md->getPhysicalSegment(cur_off, &seg_len, kIOMemoryMapperNone);
+        if (seg_pa == 0ULL || seg_len == 0 || (seg_pa & 0xFFFF000000000000ULL) != 0ULL) {
+            return false;
+        }
+        if ((seg_pa & 0xfffULL) != 0ULL) {
+            return false;
+        }
+        const IOByteCount take = (seg_len < rem) ? seg_len : rem;
+        if ((take & 0xfffULL) != 0ULL) {
+            return false;
+        }
+        addr64_t pa = seg_pa;
+        IOByteCount left = take;
+        while (left > 0) {
+            if (count >= kMaxPrpPages) {
+                return false;
+            }
+            prp_out[count++] = (uint64_t)pa;
+            pa += kPageSize;
+            left -= kPageSize;
+        }
+        cur_off += take;
+        rem -= take;
+    }
+    pages_out = count;
+    return (count >= 1 && count <= kMaxPrpPages);
 }
 
 IOReturn
@@ -1554,16 +1685,47 @@ X1ENVMeBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 
         s->nblks = chunk;
         s->lba = cur_lba;
         s->is_write = write;
+        s->zero_copy = false;
+        s->zc_pages = 0;
         s->abandoned = false;
         s->deadline = uptime_add_ms(kAsyncTimeoutMs);
         IOLockUnlock(slot_lock_);
         bool ok = true;
         if (write) {
-            if (buffer->readBytes(off, s->bounce.va, bytes) != bytes) {
-                ok = false;
+            bool used_zcw = false;
+            if (nvme_zcw_enabled() && zc_prp_) {
+                const unsigned sidx = (unsigned)(s - slots_);
+                if (build_zc_prps(buffer, off, bytes, &zc_prp_[sidx * kMaxPrpPages], s->zc_pages)) {
+                    s->zero_copy = true;
+                    used_zcw = true;
+                    __atomic_add_fetch(&zc_write_hits_, 1, __ATOMIC_RELAXED);
+                    if (__atomic_load_n(&zcw_logged_, __ATOMIC_ACQUIRE) == 0) {
+                        __atomic_store_n(&zcw_logged_, 1, __ATOMIC_RELEASE);
+                        IOLog("[x1e-nvme] write zero-copy fast path active\n");
+                    }
+                } else {
+                    __atomic_add_fetch(&zc_write_fallbacks_, 1, __ATOMIC_RELAXED);
+                }
+            }
+            if (!used_zcw) {
+                if (buffer->readBytes(off, s->bounce.va, bytes) != bytes) {
+                    ok = false;
+                } else {
+                    IOFlushProcessorCache(kernel_task, (IOVirtualAddress)s->bounce.va, bytes);
+                    __builtin_arm_dsb(0xf);
+                }
+            }
+        } else if (nvme_zc_enabled() && zc_prp_) {
+            const unsigned sidx = (unsigned)(s - slots_);
+            if (build_zc_prps(buffer, off, bytes, &zc_prp_[sidx * kMaxPrpPages], s->zc_pages)) {
+                s->zero_copy = true;
+                __atomic_add_fetch(&zc_read_hits_, 1, __ATOMIC_RELAXED);
+                if (__atomic_load_n(&zc_logged_, __ATOMIC_ACQUIRE) == 0) {
+                    __atomic_store_n(&zc_logged_, 1, __ATOMIC_RELEASE);
+                    IOLog("[x1e-nvme] read zero-copy fast path active\n");
+                }
             } else {
-                IOFlushProcessorCache(kernel_task, (IOVirtualAddress)s->bounce.va, bytes);
-                __builtin_arm_dsb(0xf);
+                __atomic_add_fetch(&zc_read_fallbacks_, 1, __ATOMIC_RELAXED);
             }
         }
         if (ok) {
@@ -1754,6 +1916,10 @@ X1ENVMeBlock::free()
     for (unsigned i = 0; i < kAsyncSlots; i++) {
         slots_[i].bounce.release();
         slots_[i].prp.release();
+    }
+    if (zc_prp_) {
+        IOFreeData(zc_prp_, sizeof(uint64_t) * kAsyncSlots * kMaxPrpPages);
+        zc_prp_ = nullptr;
     }
     if (io_lock_) { IOLockFree(io_lock_); io_lock_ = nullptr; }
     if (slot_lock_) { IOLockFree(slot_lock_); slot_lock_ = nullptr; }
